@@ -7,9 +7,9 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { BACKGROUND_CONTEXT } from "@p2/app/v1";
-import { Sessions } from "../../plugins/sessions/contract.ts";
+import { SESSIONS_OWNER, Sessions } from "../../plugins/sessions/contract.ts";
 import { Browser, browserTests, COMPOSER, composerText, setComposer } from "./browser.ts";
-import { type Fixture, holdIn, startFixture } from "./helpers.ts";
+import { type Fixture, holdWith, startFixture } from "./helpers.ts";
 
 const key = (browser: Browser, name: string, code: number) =>
 	(async () => {
@@ -58,7 +58,7 @@ describe("web composer file completion", { skip: !browserTests }, () => {
 		writeFileSync(join(fixture.workspace, "README.md"), "");
 		id = (
 			await (
-				await holdIn(fixture.browser(), Sessions, {}, "owner")
+				await holdWith(fixture.browser(), Sessions, {}, ...SESSIONS_OWNER)
 			).create({ cwd: fixture.workspace, title: "Completion" }, BACKGROUND_CONTEXT)
 		).id;
 		browser = await Browser.start();
@@ -76,8 +76,15 @@ describe("web composer file completion", { skip: !browserTests }, () => {
 	it("opens on @, applies with Enter instead of sending, closes with Escape", async () => {
 		await browser.call("Input.insertText", { text: "fix @pars" });
 		await browser.wait(`document.querySelector('.file-completion')?.textContent.includes('src/parser.ts')`);
+		// The characters the query matched are marked in the name.
+		assert.equal(
+			await browser.evaluate<string>(
+				`[...document.querySelectorAll('.file-completion .selected .file-completion-label mark')].map((m) => m.textContent).join('|')`,
+			),
+			"pars",
+		);
 		await enter(browser);
-		await browser.wait(`${composerText}==='fix @src/parser.ts '`);
+		await browser.wait(`${composerText}==='fix src/parser.ts '`);
 		assert.equal(await popover(browser), "");
 		assert.equal(
 			await browser.evaluate<number>(`document.querySelectorAll('.messages .user').length`),
@@ -88,7 +95,31 @@ describe("web composer file completion", { skip: !browserTests }, () => {
 		await browser.wait(`document.querySelector('.file-completion')?.textContent.includes('README.md')`);
 		await key(browser, "Escape", 27);
 		await browser.wait(`!document.querySelector('.file-completion')`);
-		assert.equal(await value(browser), "fix @src/parser.ts @READ");
+		assert.equal(await value(browser), "fix src/parser.ts @READ");
+		await clear();
+	});
+
+	// pi #12758: models copy a leading `@` into tool paths, so an applied item loses its `@`, a directory too.
+	it("an accepted directory loses its @ and the popover lists what is inside", async () => {
+		await browser.call("Input.insertText", { text: "see @sr" });
+		await browser.wait(`document.querySelector('.file-completion .selected')?.textContent.startsWith('src/')`);
+		await enter(browser);
+		await browser.wait(`${composerText}==='see src/'`);
+		await browser.wait(`document.querySelector('.file-completion')?.textContent.includes('parser.ts')`);
+		await enter(browser);
+		await browser.wait(`${composerText}==='see src/parser.ts '`);
+		await clear();
+	});
+
+	// pi #12758: Enter before the refreshed list arrives applies the item to the token as it is now.
+	it("applies an item of a list shown for a shorter token to the whole token", async () => {
+		await browser.call("Input.insertText", { text: "see @sr" });
+		await browser.wait(`document.querySelector('.file-completion .selected')?.textContent.startsWith('src/')`);
+		await enter(browser);
+		await browser.wait(`document.querySelector('.file-completion')?.textContent.includes('parser.ts')`);
+		await browser.call("Input.insertText", { text: "pa" });
+		await enter(browser);
+		await browser.wait(`${composerText}==='see src/parser.ts '`);
 		await clear();
 	});
 

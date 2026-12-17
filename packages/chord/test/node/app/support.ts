@@ -1,12 +1,15 @@
 // Test support for the app kit (slice 13): an app started in a temporary data directory with a temporary plugins root,
 // the tests' API (Chord's surface as `@test/app/v1`), a worker kind whose entry is the fixture worker, and requests to
-// it as a browser or a command-line client would make them.
+// it as a browser or a command-line client would make them; a start script run in a child Node process.
 
-import { mkdtemp, rm } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { type FileHandle, mkdir, mkdtemp, open, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach } from "vitest";
+import { promisify } from "node:util";
+import { vi } from "vitest";
+import { afterEachTest } from "../../../../../vitest.support-hooks.ts";
 import { BACKGROUND_CONTEXT as context } from "../../../src/context/index.ts";
 import { type Address, hostKind, int, method, remote, str, unknown } from "../../../src/contracts/index.ts";
 import type { Principal } from "../../../src/data/index.ts";
@@ -54,7 +57,7 @@ export const WORKER_ENTRY = fileURLToPath(new URL("../fixtures/app/worker.ts", i
 
 const made: string[] = [];
 
-afterEach(async () => {
+afterEachTest(async () => {
 	for (const dir of made.splice(0)) await rm(dir, { recursive: true, force: true });
 });
 
@@ -69,7 +72,11 @@ export async function tempDir(): Promise<string> {
  * What a test app takes: `AppOptions` but its principals (the test app's), and plugins (directory name to files)
  * written into its root first.
  */
-type TestAppOptions<P extends Principal> = Partial<Omit<AppOptions<P>, "principal">> & {
+type TestAppOptions<P extends Principal> = Partial<Omit<AppOptions<P>, "principal" | "root">> & {
+	/** The built-in plugins root: a temporary one by default. */
+	readonly root?: string;
+	/** Whether the app marks its built-in root installed (`AppOptions.root`'s `installed`, D210). */
+	readonly rootInstalled?: boolean;
 	readonly plugins?: Readonly<Record<string, Readonly<Record<string, string>>>>;
 	readonly withWorkers?: boolean;
 	/** Whether the app is handed out before its bases are built (`basesBuilt`): after by default. */
@@ -106,8 +113,7 @@ export async function startTestApp<P extends Principal>(
 	const dataDir = options.dataDir ?? join(base, "data");
 	const root = options.root ?? join(base, "plugins");
 	await writeFiles(root, { ".keep": "" });
-	for (const [dir, files] of Object.entries(options.plugins ?? {}))
-		await writePlugin(root, dir, `@test/${dir}`, files);
+	for (const [dir, files] of Object.entries(options.plugins ?? {})) await writePlugin(root, dir, files);
 	await settleFileEvents();
 	const errors: unknown[] = [];
 	const app = await startServer<P>(
@@ -115,7 +121,6 @@ export async function startTestApp<P extends Principal>(
 		{
 			name: "chord-test",
 			dataDir,
-			root,
 			listen: { host: "127.0.0.1", port: 0 },
 			api: API,
 			kinds: { server: { platform: "node" }, worker: { platform: "node" } },
@@ -135,6 +140,7 @@ export async function startTestApp<P extends Principal>(
 					: [],
 			onError: (error) => errors.push(error),
 			...options,
+			root: options.rootInstalled === true ? { path: root, installed: true } : root,
 		} as AppOptions<P>,
 		context,
 	);
@@ -160,16 +166,12 @@ export const Notes = remote("test.notes", {
 	version: 1,
 	params: { id: str() },
 	hostAddress: ({ id }) => Project({ id }),
-	variants: {
-		main: {
-			state: { text: str(), start: unknown() },
-			methods: {
-				write: method(str()),
-				visit: method(str(), int()),
-				attach: method(str(), str()),
-				file: method(str(), str()),
-			},
-		},
+	state: { text: str(), start: unknown() },
+	methods: {
+		write: method(str()),
+		visit: method(str(), int()),
+		attach: method(str(), str()),
+		file: method(str(), str()),
 	},
 });
 
@@ -185,20 +187,21 @@ export const NOTES_PLUGIN: Readonly<Record<string, string>> = {
 		"\tversion: 1,",
 		"\tparams: { id: str() },",
 		"\thostAddress: ({ id }) => Project({ id }),",
-		"\tvariants: { main: { state: { text: str(), start: unknown() }, methods: {",
+		"\tstate: { text: str(), start: unknown() },",
+		"\tmethods: {",
 		"\t\twrite: method(str()), visit: method(str(), int()), attach: method(str(), str()), file: method(str(), str()),",
-		"\t} } },",
+		"\t},",
 		"});",
 	].join("\n"),
 	"worker.ts": [
-		'import { defineFacet, defineState, defineTable, Files, int, local, method, obj, str, WorkerInfo } from "@test/app/v1";',
+		'import { defineFacet, defineDocument, defineTable, Files, int, local, method, obj, str, WorkerInfo } from "@test/app/v1";',
 		'import { Notes } from "./contract.ts";',
-		'const Text = defineState("test.text", { schema: obj({ text: str() }), version: 1, initial: () => ({ text: "" }), persist: true, checkpointWhen: () => false });',
+		'const Text = defineDocument("test.text", { schema: obj({ text: str() }), version: 1, initial: () => ({ text: "" }), persist: true, checkpointWhen: () => false });',
 		'const Visits = defineTable("test.visits", { version: 1, columns: { page: str(), count: int() }, key: ["page"] });',
 		'const Store = local("test.store", { version: 1, params: {}, members: { text: str(), write: method(str()), visit: method(str(), int()) } });',
 		"export default defineFacet((host) => {",
 		"\thost.serve(Store, (_params, self) => {",
-		"\t\tconst text = self.state(Text);",
+		"\t\tconst text = self.document(Text);",
 		"\t\tconst visits = self.table(Visits);",
 		"\t\treturn {",
 		"\t\t\ttext: self.derive([text], ([value]) => value.text),",
@@ -211,14 +214,14 @@ export const NOTES_PLUGIN: Readonly<Record<string, string>> = {
 		"\t\tconst info = self.get(WorkerInfo, {});",
 		"\t\tconst files = self.get(Files, {});",
 		"\t\tconst decoder = new TextDecoder();",
-		'\t\treturn { variant: "main", members: {',
+		"\t\treturn {",
 		"\t\t\ttext: self.derive([store.text], ([value]) => value),",
 		"\t\t\tstart: self.derive([info.start], ([value]) => value),",
 		"\t\t\twrite: (next, ctx) => store.write(next, ctx),",
 		"\t\t\tvisit: (page, ctx) => store.visit(page, ctx),",
 		'\t\t\tattach: async (body, ctx) => (await files.put({ space: "notes", path: "note.txt", mime: "text/plain", source: "test", bytes: new TextEncoder().encode(body) }, ctx)).id,',
 		"\t\t\tfile: async (id, ctx) => decoder.decode(await files.read({ id, offset: 0, length: 1024 }, ctx)),",
-		"\t\t} };",
+		"\t\t};",
 		"\t});",
 		"});",
 	].join("\n"),
@@ -241,4 +244,75 @@ export async function bearerFor<P extends Principal>(
 		context,
 	);
 	return { authorization: `Bearer ${token}` };
+}
+
+/** A sync of a file handle: a file or a directory, and its inode. */
+export type Sync = { readonly kind: "file" | "directory"; readonly ino: number };
+
+/**
+ * Records every file handle's `sync` from now on (Node's FileHandle prototype, found through a handle on `dir`), and
+ * runs `during` at each one, before it syncs; `restore` ends it.
+ */
+export async function recordSyncs(
+	dir: string,
+	during: (sync: Sync) => Promise<void> = async () => {},
+): Promise<{ readonly syncs: Sync[]; restore(): void }> {
+	const probe = await open(dir, "r");
+	const prototype = Object.getPrototypeOf(probe) as FileHandle;
+	await probe.close();
+	const original = prototype.sync;
+	const syncs: Sync[] = [];
+	const spy = vi.spyOn(prototype, "sync").mockImplementation(async function (this: FileHandle) {
+		const info = await this.stat();
+		const sync: Sync = { kind: info.isDirectory() ? "directory" : "file", ino: info.ino };
+		syncs.push(sync);
+		await during(sync);
+		return Reflect.apply(original, this, []);
+	});
+	return { syncs, restore: () => spy.mockRestore() };
+}
+
+/**
+ * Runs a start script in `dir` (a child Node process, the script its entry: what the kit scans): `head` at its top, a
+ * server started with an empty plugins root (`started`, its reports in `errors`, `named()` the base files its marks name
+ * by file name, `until(files)` waiting until they are `files`: comma-separated, `none` for none, `settle()` waiting
+ * until its watches deliver an edit's events: `FileEvents`), then `body`; what it printed, by line.
+ */
+export async function runStart(dir: string, head: readonly string[], body: readonly string[]): Promise<string[]> {
+	await mkdir(join(dir, "plugins"));
+	const app = fileURLToPath(new URL("../../../src/node/app/index.ts", import.meta.url));
+	const ctx = fileURLToPath(new URL("../../../src/context/index.ts", import.meta.url));
+	const events = fileURLToPath(new URL("../file-events.ts", import.meta.url));
+	await writeFile(
+		join(dir, "start.ts"),
+		[
+			`import { closeSync, constants, openSync, readdirSync, readlinkSync, unlinkSync, writeSync } from "node:fs";`,
+			`import { writeFile } from "node:fs/promises";`,
+			`import { basename } from "node:path";`,
+			`import { BACKGROUND_CONTEXT as context } from ${JSON.stringify(ctx)};`,
+			`import { startServer } from ${JSON.stringify(app)};`,
+			`import { FileEvents } from ${JSON.stringify(events)};`,
+			...head,
+			// Made before the server watches anything; `settle()` waits until its watches deliver an edit's events.
+			"const fileEvents = new FileEvents();",
+			"const settle = () => fileEvents.settle();",
+			"const errors: { kind: string }[] = [];",
+			'const named = () => started.plugins.state.value.base.map((path) => basename(path)).join(",") || "none";',
+			"const until = async (files: string) => { while (named() !== files) await new Promise((resolve) => setTimeout(resolve, 20)); };",
+			"const started = await startServer({",
+			`\tname: "chord-test", dataDir: ${JSON.stringify(join(dir, "data"))}, root: ${JSON.stringify(join(dir, "plugins"))},`,
+			'\tapi: { name: "@test/app", versions: ["v1"], modules: { "@test/app/v1": {} } }, kinds: { server: { platform: "node" } },',
+			'\tprincipal: { server: { kind: "server" }, owner: { kind: "owner" } }, onError: (error) => errors.push(error),',
+			"}, context);",
+			...body,
+			"await started.close(context);",
+			"await fileEvents.close();",
+		].join("\n"),
+	);
+	const { stdout } = await promisify(execFile)(
+		process.execPath,
+		["--conditions=source", "--experimental-strip-types", "--no-warnings", join(dir, "start.ts")],
+		{ timeout: 30_000 },
+	);
+	return stdout.trim().split("\n");
 }

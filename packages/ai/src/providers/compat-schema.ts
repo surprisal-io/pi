@@ -266,6 +266,8 @@ const OpenAICompletionsCompatProperties = {
 				stringLiteral("openai"),
 				stringLiteral("openrouter"),
 				stringLiteral("deepseek"),
+				// Deprecated alias: keep existing models.json files valid now that Ant Ling uses the DeepSeek toggle.
+				stringLiteral("ant-ling"),
 				stringLiteral("together"),
 				stringLiteral("baseten"),
 				stringLiteral("zai"),
@@ -273,11 +275,10 @@ const OpenAICompletionsCompatProperties = {
 				stringLiteral("chat-template"),
 				stringLiteral("qwen-chat-template"),
 				stringLiteral("string-thinking"),
-				stringLiteral("ant-ling"),
 			],
 			{
 				description:
-					'Format for reasoning or thinking parameters. When omitted, Pi auto-detects the format from the provider URL. "openai" uses reasoning_effort, "openrouter" uses reasoning.effort, "deepseek" uses thinking.type plus reasoning_effort when supported, "together" uses reasoning.enabled plus reasoning_effort when supported, "baseten" uses configurable chat_template_args plus reasoning_effort when supported, "zai" uses thinking.type, "qwen" uses top-level enable_thinking, "qwen-chat-template" uses chat_template_kwargs.enable_thinking and preserve_thinking, "chat-template" uses configurable chat_template_kwargs, "string-thinking" uses top-level thinking, and "ant-ling" uses reasoning.effort only when the mapped effort is non-null.',
+					'Format for reasoning or thinking parameters. When omitted, Pi auto-detects the format from the provider URL. "openai" uses reasoning_effort, "openrouter" uses reasoning.effort, "deepseek" (deprecated alias: "ant-ling") uses thinking.type plus reasoning_effort when supported, "together" uses reasoning.enabled plus reasoning_effort when supported, "baseten" uses configurable chat_template_args plus reasoning_effort when supported, "zai" uses thinking.type, "qwen" uses top-level enable_thinking, "qwen-chat-template" uses chat_template_kwargs.enable_thinking and preserve_thinking, "chat-template" uses configurable chat_template_kwargs, and "string-thinking" uses top-level thinking.',
 			},
 		),
 	),
@@ -539,6 +540,11 @@ const BedrockCompatProperties = {
 		description: "Whether the model supports Bedrock strict tool schemas.",
 		default: false,
 	}),
+	supportsReasoningReplay: optionalCompatBoolean({
+		description:
+			"Whether the model accepts reasoning blocks from earlier assistant messages. When false, earlier reasoning is not sent back. The generated catalog disables this for Kimi K3 models, which fail on Converse when it is sent.",
+		default: true,
+	}),
 };
 
 export const BedrockCompatSchema = openObject(BedrockCompatProperties, {
@@ -579,7 +585,7 @@ const SystemOneCompatProperties = {
 	imageInput: opt(
 		union([stringLiteral("assets"), stringLiteral("images"), stringLiteral("state-image-urls")], {
 			description:
-				'How the service takes classifier images. "assets" sends TypeSafe\'s assets map (PNG and JPEG) and references the images from the state, as TypeSafe and Jev on Workers AI expect. "images" sends Clef\'s images list of data URLs (PNG, JPEG, and WebP, at most four), as Clef on Workers AI expects. "state-image-urls" places image_url parts before the state, as OpenRouter expects; OpenRouter drops assets without an error. Auto-detected from the provider, baseUrl, and model ID. Classifier models read it from the provider-level compat; models and modelOverrides entries apply to chat models only.',
+				'How the service takes classifier images. "assets" sends TypeSafe\'s assets map (PNG and JPEG) and references the images from the state, as TypeSafe and Jev on Workers AI expect. "images" sends Clef\'s images list of data URLs (PNG, JPEG, and WebP; the model\'s inputLimits.images.maxPerRequest caps the count), as Clef on Workers AI expects. "state-image-urls" places image_url parts before the state, as OpenRouter expects; OpenRouter drops assets without an error. Auto-detected from the provider, baseUrl, and model ID. Classifier models read it from the provider-level compat, their models entry, and their classifierModelOverrides entry.',
 		}),
 	),
 	sendImageOptInHeader: optionalCompatBoolean({

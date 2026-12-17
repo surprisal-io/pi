@@ -8,7 +8,7 @@
 import { type Context, type ContextKey, createContextKey, withContextValue } from "../context/index.ts";
 import type { Address } from "../contracts/index.ts";
 import type { FailureCause, Principal } from "../data/index.ts";
-import { asChordError, sameCause } from "../data/internal.ts";
+import { asChordError, keptError, sameCause } from "../data/internal.ts";
 import type { Path, PathGate, Upstream } from "../remote/internal.ts";
 import type { Watchable } from "../watch.ts";
 import { type Admission, type AdmitSelf, Decision, type Verdict } from "./admission.ts";
@@ -137,6 +137,7 @@ export class RouteAdmission {
 				// The admission's references act as the host.
 				caller: { principal: this.#host.principal, incarnation: this.#host.incarnation },
 				dependent: undefined,
+				version: undefined,
 				moved: () => this.#moved(made),
 			}),
 			path,
@@ -151,7 +152,8 @@ export class RouteAdmission {
 			made.decision.declare((self) => this.#admit(principal, address, self), this.#context);
 		} catch (error) {
 			made.state = WAITING;
-			made.verdict = { kind: "broken", error: asChordError(error, address.key) };
+			// Kept as its verdict: an inert copy (an admission's request may throw a plugin's error).
+			made.verdict = { kind: "broken", error: keptError(asChordError(error, address.key)) };
 			this.#tell(made, holder);
 			return false;
 		}

@@ -53,7 +53,7 @@ import { appendAssistantMessageDiagnostic } from "../utils/diagnostics.ts";
 import { normalizeProviderError } from "../utils/error-body.ts";
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
 import { providerHeadersToRecord } from "../utils/headers.ts";
-import { type ClientIdentity, getClientVersion } from "../utils/identity.ts";
+import { type ClientIdentity, getClientName, getClientVersion } from "../utils/identity.ts";
 import { resolveHttpProxyUrlForTarget } from "../utils/node-http-proxy.ts";
 import { getProviderEnvValue } from "../utils/provider-env.ts";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
@@ -272,6 +272,10 @@ export const stream: StreamFunction<"bedrock-converse-stream", BedrockOptions> =
 		let responseRequestId: string | undefined;
 
 		try {
+			// The AWS SDK sends through its own request handler and has no fetch hook.
+			if (options.fetch && options.fetch !== globalThis.fetch) {
+				throw new Error("Custom fetch is not supported by the Amazon Bedrock adapter");
+			}
 			const supportsStrictMode = model.compat?.supportsStrictMode ?? false;
 			const client = new BedrockRuntimeClient(config);
 			let observedRawResponse = false;
@@ -527,7 +531,10 @@ function isReservedHeader(key: string): boolean {
 function bedrockUserAgent(identity: ClientIdentity | undefined): string | [string, string?][] {
 	const mode = identity?.userAgent ?? "detailed";
 	if (typeof mode === "object") return mode.custom;
-	return mode === "short" ? [["pi"]] : [["pi", getClientVersion(identity)]];
+	const pairs: [string, string?][] = mode === "short" ? [["pi"]] : [["pi", getClientVersion(identity)]];
+	const client = getClientName(identity);
+	if (client !== "") pairs.push([client]);
+	return pairs;
 }
 
 /**
@@ -1089,6 +1096,7 @@ function convertMessages(
 							});
 							break;
 						case "thinking": {
+							if (model.compat?.supportsReasoningReplay === false) continue;
 							// Encrypted reasoning is opaque: replay the stored payload as the
 							// `redactedContent` member instead of lowering it to reasoning text.
 							if (c.redacted) {
@@ -1321,7 +1329,26 @@ function buildAdditionalModelRequestFields(
 	model: Model<"bedrock-converse-stream">,
 	options: BedrockOptions,
 ): Record<string, any> | undefined {
-	if (!options.reasoning || !model.reasoning) {
+	if (!model.reasoning) {
+		return undefined;
+	}
+
+	const candidates = getModelMatchCandidates(model.id, model.name);
+
+	const isOpenAiGpt = candidates.some((s) => s.includes("gpt-"));
+
+	if (!isAnthropicClaudeModel(model) && !isOpenAiGpt) {
+		// Other families (Kimi K3, GLM 5.3) take a flat reasoning_effort. Converse forwards it without
+		// validating it, so send only values the model's thinkingLevelMap lists. Off is sent too:
+		// without a value, models such as Kimi K3.1 reason at max.
+		// Nova and Grok also land here but have no thinkingLevelMap in the catalog, so they send
+		// nothing: Nova 2 takes effort as reasoningConfig.maxReasoningEffort, and Grok documents
+		// no effort field for Converse.
+		const effort = model.thinkingLevelMap?.[options.reasoning ?? "off"];
+		return typeof effort === "string" ? { reasoning_effort: effort } : undefined;
+	}
+
+	if (!options.reasoning) {
 		return undefined;
 	}
 
@@ -1374,20 +1401,14 @@ function buildAdditionalModelRequestFields(
 		return result;
 	}
 
-	const candidates = getModelMatchCandidates(model.id, model.name);
-
 	if (candidates.some((s) => s.includes("gpt-oss"))) {
 		return { reasoning_effort: OPENAI_GPT_OSS_EFFORT[options.reasoning] };
 	}
 
-	if (candidates.some((s) => s.includes("gpt-"))) {
-		const mapped = model.thinkingLevelMap?.[options.reasoning];
-		return {
-			reasoning: { effort: typeof mapped === "string" ? mapped : OPENAI_GPT_EFFORT[options.reasoning] },
-		};
-	}
-
-	return undefined;
+	const mapped = model.thinkingLevelMap?.[options.reasoning];
+	return {
+		reasoning: { effort: typeof mapped === "string" ? mapped : OPENAI_GPT_EFFORT[options.reasoning] },
+	};
 }
 
 type OpenAIGptEffort = "low" | "medium" | "high" | "xhigh" | "max";

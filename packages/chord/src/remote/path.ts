@@ -102,6 +102,14 @@ export class Path {
 		return this.#holders.size > (this.#withheld?.size ?? 0);
 	}
 
+	/**
+	 * Whether a denial released `holder` on `link`, the current link, and it is not held there again yet: what still
+	 * comes from `link` for it answers its released hold.
+	 */
+	releasedOn(holder: Upstream, link: HostLink): boolean {
+		return this.#link === link && this.#released?.has(holder) === true;
+	}
+
 	/** Whether its gate holds `holder` back now (it is on no link). */
 	withholds(holder: Upstream): boolean {
 		return this.#withheld?.has(holder) === true;
@@ -131,6 +139,14 @@ export class Path {
 	 */
 	requested(holder: Upstream): void {
 		if (this.#link === undefined && this.#withheld?.has(holder) !== true) this.#changed({ kind: "attached", holder });
+	}
+
+	/**
+	 * A placement chose this path and nothing was attached (its reference was released while the placement ran): with
+	 * no holder its route is told as at a last release, so it forgets an address nothing keeps.
+	 */
+	unused(): void {
+		if (this.#holders.size === 0) this.#changed(RELEASED);
 	}
 
 	/** `holder` was released or ended; no later link holds it. */

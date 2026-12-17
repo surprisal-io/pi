@@ -1,8 +1,10 @@
 // Chord v2's plugins component (`@earendil-works/chord/plugins`; slices 7c, 12): plugin directories and single-file
 // plugins found, built into scripts checked against the app's API, evaluated, loaded and reloaded per plugin, watched,
 // rolled out and installed, and a plugin tested alone. Node-only (`fs`, esbuild, `vm`); esbuild is an optional peer
-// dependency, imported only here.
+// dependency, imported only here. `esbuildBuild` is esbuild's `build`, counted: an app that loads Chord builds through
+// it, since Chord stops esbuild's one service of the process once idle.
 
+export { esbuildBuild } from "../esbuild.ts";
 export type { BaseInputs } from "./base-inputs.ts";
 export { type AppApi, type BuildInput, type BuildOptions, type BuiltFacet, buildFacet } from "./build.ts";
 export {
@@ -10,11 +12,20 @@ export {
 	type DiscoveryOptions,
 	type DiscoveryProblem,
 	discoverPlugins,
+	type ExcludedPlugin,
+	type NameClaim,
 	type Plugin,
+	type PluginChoice,
 	type PluginRoot,
+	type PluginsDiscovery,
+	type ShadowedPlugin,
 } from "./discover.ts";
 export { type BuiltScript, type EvaluateOptions, evaluateFacet, type HostPackages, pluginFile } from "./evaluate.ts";
+export { FacetCache, type FacetCacheOptions } from "./facet-cache.ts";
 export {
+	type FetchOptions,
+	FetchRefused,
+	fetchPlugin,
 	type InstallOptions,
 	type InstallPluginOptions,
 	installDependencies,
@@ -22,6 +33,7 @@ export {
 	type PluginSource,
 } from "./install.ts";
 export {
+	type AppliedChanges,
 	type Built,
 	createPlugins,
 	type KindDefinition,

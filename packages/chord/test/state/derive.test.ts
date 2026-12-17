@@ -2,12 +2,13 @@ import { describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT as context } from "../../src/context/index.ts";
 import { arr, int, local, method, obj, str } from "../../src/contracts/index.ts";
 import { applyImmutable, type Op } from "../../src/delta/index.ts";
-import { defineState, type SingletonHandle } from "../../src/documents/index.ts";
-import type { Self } from "../../src/host/index.ts";
+import { defineDocument, type SingletonHandle } from "../../src/documents/index.ts";
+import { createHost, defineFacet, type Self } from "../../src/host/index.ts";
 import { ChordObject } from "../../src/host/object.ts";
 import type { JsonValue } from "../../src/json.ts";
+import { defineRegistry } from "../../src/registries/index.ts";
 import { mapShared } from "../../src/state/index.ts";
-import { Batch, Derive, Source, type Subscriber } from "../../src/state/internal.ts";
+import { Batch, Derive, type FramedOwner, FramedSource, Source, type Subscriber } from "../../src/state/internal.ts";
 import type { Watchable, WatchCall } from "../../src/watch.ts";
 import {
 	changesOf,
@@ -22,7 +23,7 @@ import {
 
 const objects = instancesOf(ChordObject, "attempt");
 
-const Num = defineState("num", { schema: obj({ n: int() }), version: 1, initial: () => ({ n: 0 }) });
+const Num = defineDocument("num", { schema: obj({ n: int() }), version: 1, initial: () => ({ n: 0 }) });
 const Store = local("app.store", {
 	version: 1,
 	params: {},
@@ -31,7 +32,7 @@ const Store = local("app.store", {
 
 /** A store with a number, its double, and a setter. */
 function serveStore(self: Self) {
-	const num = self.state(Num);
+	const num = self.document(Num);
 	return {
 		n: self.derive([num], ([v]) => v.n),
 		double: self.derive([num], ([v]) => v.n * 2),
@@ -75,7 +76,7 @@ describe("the pull model", () => {
 		const { host } = await loaded(
 			(h) =>
 				h.serve(Diamond, (_, self) => {
-					const num = self.state(Num);
+					const num = self.document(Num);
 					const b = self.derive([num], ([v]) => v.n + 1);
 					const c = self.derive([num], ([v]) => v.n + 2);
 					return {
@@ -123,7 +124,7 @@ describe("the pull model", () => {
 		const { host } = await loaded(
 			(h) =>
 				h.serve(Parity, (_, self) => {
-					const num = self.state(Num);
+					const num = self.document(Num);
 					return {
 						even: self.derive([num], ([v]) => ({ even: v.n % 2 })),
 						set: async (n, ctx) => {
@@ -392,7 +393,7 @@ async function failingDerives() {
 	});
 	const { host, errors } = await loaded((h) =>
 		h.serve(Failing, (_, self) => {
-			const num = self.state(Num);
+			const num = self.document(Num);
 			const t = self.derive([num], ([v]) => {
 				if (v.n === 1 || v.n < 0) throw THREW;
 				return v.n;
@@ -441,7 +442,7 @@ describe("GC", () => {
 		const refs: WeakRef<object>[] = [];
 		const { host } = await loaded((h) =>
 			h.serve(Paged, (_, self) => {
-				const num = self.state(Num);
+				const num = self.document(Num);
 				const t = self.derive([num], ([v]) => {
 					if (v.n === 1) throw THREW;
 					return v.n;
@@ -481,7 +482,7 @@ describe("GC of handed-out errors", () => {
 		await (async () => {
 			const { host } = await loaded((h) =>
 				h.serve(Fresh, (_, self) => {
-					const num = self.state(Num);
+					const num = self.document(Num);
 					const t = self.derive([num], ([v]) => {
 						// A fresh error: its stack's frames hold the derive, the document and the attempt.
 						if (v.n === 1) throw new Error("fresh");
@@ -510,6 +511,177 @@ describe("GC of handed-out errors", () => {
 		})();
 		expect(kept).toHaveLength(1);
 		await expectCollected(...refs);
+	});
+});
+
+describe("what a failed derive keeps (hot swap)", () => {
+	/** A maker of errors of a class of its own (a plugin's), whose getter keeps `code`: a weak reference to `code`. */
+	function thrower(message: string): { readonly make: () => Error; readonly code: WeakRef<object> } {
+		const code = { message };
+		class ComputeError extends Error {
+			get detail(): string {
+				return code.message;
+			}
+		}
+		return { make: () => new ComputeError(code.message), code: new WeakRef(code) };
+	}
+
+	it("keeps every failure of an episode as an inert copy: what made each is collected while it stays failed", async () => {
+		const reports: unknown[] = [];
+		const batch = new Batch(() => {}, undefined);
+		let make: (() => Error) | undefined;
+		const derived = new Derive(
+			[],
+			() => {
+				throw make!();
+			},
+			batch,
+		);
+		derived.attach(
+			(input) => input as Source,
+			(error) => void reports.push(error),
+		);
+		const fail = (message: string): WeakRef<object> => {
+			const made = thrower(message);
+			make = made.make;
+			derived.invalidate();
+			expect(derived.start().kind).toBe("failed");
+			make = undefined;
+			return made.code;
+		};
+		const first = fail("first");
+		const second = fail("second");
+		// Reported once (the episode's first, the error itself); the second is only kept.
+		expect(reports).toHaveLength(1);
+		reports.length = 0;
+		await expectCollected(first, second);
+		expect(() => derived.value).toThrow("second");
+	});
+
+	it("keeps a source's throw as an inert copy, and the source keeps its own", async () => {
+		const batch = new Batch(() => {}, undefined);
+		let make: (() => Error) | undefined;
+		const source = new Derive(
+			[],
+			() => {
+				throw make!();
+			},
+			batch,
+		);
+		const derived = new Derive([source], ([value]) => value as JsonValue, batch);
+		source.attach(
+			(input) => input as Source,
+			() => {},
+		);
+		derived.attach(
+			(input) => input as Source,
+			() => {},
+		);
+		const code = (() => {
+			const made = thrower("source");
+			make = made.make;
+			expect(derived.start().kind).toBe("failed");
+			make = undefined;
+			return made.code;
+		})();
+		await expectCollected(code);
+		expect(() => derived.value).toThrow("source");
+	});
+});
+
+describe("what a derive's watch is told of a failure (hot swap)", () => {
+	it("a watch busy with an earlier call is told the stored copy: the thrower's code is collected while it waits", async () => {
+		const batch = new Batch(() => {}, undefined);
+		let current: Error | undefined;
+		const source = new Derive(
+			[],
+			() => {
+				if (current !== undefined) throw current;
+				return 1;
+			},
+			batch,
+		);
+		source.attach(
+			(input) => input as Source,
+			() => {},
+		);
+		const watch = await source.watch(context);
+		const code = (() => {
+			const code = { generation: 0 };
+			class OwnError extends Error {
+				get generation(): number {
+					return code.generation;
+				}
+			}
+			current = new OwnError("bad");
+			batch.commit(() => source.invalidate(), context);
+			current = undefined;
+			return new WeakRef(code);
+		})();
+		// The failure call waits for the watch to start: what it holds meanwhile is the copy.
+		await expectCollected(code);
+		const told: unknown[] = [];
+		watch.start(async (call) => {
+			if (call.kind === "failed") told.push(call.error);
+		});
+		await delivered();
+		expect(told.map((error) => [(error as Error).constructor, (error as Error).name])).toEqual([[Error, "Error"]]);
+		await watch.stop();
+	});
+
+	it("a member derived through a registry entry: a listener still busy holds no retired provider's error", async () => {
+		const Command = defineRegistry<() => number, () => number>("gc.command", { version: 1 });
+		const Reader = local("gc.reader", { version: 1, params: {}, members: { n: int() } });
+		const reader = {
+			name: "@gc/reader",
+			facet: defineFacet((h) =>
+				h.serve(Reader, (_, self) => ({ n: self.derive([self.registry(Command)], ([call]) => call()) })),
+			),
+		};
+		const provider = (generation: number) => {
+			const code = { generation };
+			class OwnError extends Error {
+				get generation(): number {
+					return code.generation;
+				}
+			}
+			const run = (): number => {
+				if (code.generation >= 2) throw new OwnError("bad");
+				return code.generation;
+			};
+			const facet = defineFacet((h) => h.serve(Command, { compose: () => run }));
+			return { plugins: [{ name: "@gc/provider", facet }, reader], code: new WeakRef(code) };
+		};
+		const host = createHost({ onError: () => {} });
+		await host.load(provider(0).plugins, context);
+		const ref = await host.get(Reader, {}, context);
+		const watch = await ref.n.watch(context);
+		const busy = Promise.withResolvers<void>();
+		const started = Promise.withResolvers<unknown>();
+		const told = Promise.withResolvers<unknown>();
+		watch.start(async (call) => {
+			if (call.kind === "value") {
+				started.resolve(call.value);
+				await busy.promise;
+			} else told.resolve(call.error);
+		});
+		const reload = async (generation: number): Promise<WeakRef<object>> => {
+			const { plugins, code } = provider(generation);
+			await host.reload(plugins, context);
+			await delivered();
+			return code;
+		};
+		await reload(1);
+		expect(await started.promise).toBe(1);
+		const second = await reload(2);
+		await reload(3);
+		expect(() => ref.n.value).toThrow("bad");
+		await expectCollected(second);
+		busy.resolve();
+		expect(((await told.promise) as Error).constructor).toBe(Error);
+		await watch.stop();
+		ref.release();
+		await host.close(context);
 	});
 });
 
@@ -542,7 +714,11 @@ describe("mapShared", () => {
 	});
 });
 
-const ListV1 = defineState("list", { schema: obj({ items: arr(str()) }), version: 1, initial: () => ({ items: [] }) });
+const ListV1 = defineDocument("list", {
+	schema: obj({ items: arr(str()) }),
+	version: 1,
+	initial: () => ({ items: [] }),
+});
 
 describe("the retired flag", () => {
 	it("a derive over a retired source publishes retired: true although its value and ops are unchanged (rule 21)", async () => {
@@ -550,7 +726,7 @@ describe("the retired flag", () => {
 		let many: Watchable<boolean> | undefined;
 		let twice: Watchable<boolean> | undefined;
 		await restartable(objects, (_, self) => {
-			list = self.state(ListV1);
+			list = self.document(ListV1);
 			many = self.derive([list], ([value]) => value.items.length > 1);
 			twice = self.derive([many], ([value]) => !value);
 		});
@@ -567,13 +743,13 @@ describe("the retired flag", () => {
 	});
 
 	it("a retirement while the derive is failed travels with its next good value", async () => {
-		const Gate = defineState("gate", { schema: obj({ on: int() }), version: 1, initial: () => ({ on: 0 }) });
+		const Gate = defineDocument("gate", { schema: obj({ on: int() }), version: 1, initial: () => ({ on: 0 }) });
 		let num: SingletonHandle<{ n: number }> | undefined;
 		let gate: SingletonHandle<{ on: number }> | undefined;
 		let n: Watchable<number> | undefined;
 		await restartable(objects, (_, self) => {
-			num = self.state(Num);
-			gate = self.state(Gate);
+			num = self.document(Num);
+			gate = self.document(Gate);
 			n = self.derive([num, gate], ([v, g]) => {
 				if (g.on === 1 && v.n === 0) throw THREW;
 				return v.n;
@@ -602,7 +778,7 @@ describe("the retired flag", () => {
 		let list: SingletonHandle<{ items: string[] }> | undefined;
 		let bottom: Watchable<number> | undefined;
 		await restartable(objects, (_, self) => {
-			list = self.state(ListV1);
+			list = self.document(ListV1);
 			let previous: Watchable<number> = self.derive([list], ([value]) => value.items.length);
 			// 13 layers of two derives joined by a third: 2^13 paths from the top to the bottom.
 			for (let layer = 0; layer < 13; layer++) {
@@ -623,5 +799,214 @@ describe("the retired flag", () => {
 			visits.mockRestore();
 		}
 		expect(frames.at(-1)).toMatchObject({ retired: true });
+	});
+});
+
+describe("following its sources (ERNDL-1242)", () => {
+	it("follows each source while something follows it, through chains and diamonds, once per follower edge", async () => {
+		const { source, batch } = await cell();
+		const left = new Derive([source], ([n]) => (n as number) + 1, batch);
+		const right = new Derive([source], ([n]) => (n as number) + 2, batch);
+		const top = new Derive([left, right], ([a, b]) => (a as number) + (b as number), batch);
+		for (const derive of [left, right, top])
+			derive.attach(
+				(input) => input as Source,
+				() => {},
+			);
+		expect(source.followers).toBe(0);
+		const subscriber: Subscriber = { advance: () => {}, end: () => {}, endAfterDelivery: () => {} };
+		top.subscribe(subscriber);
+		expect([top.followers, left.followers, right.followers, source.followers]).toEqual([1, 1, 1, 2]);
+		top.follow();
+		// Only the first follower is passed down.
+		expect(source.followers).toBe(2);
+		top.unfollow();
+		top.unsubscribe(subscriber);
+		expect([left.followers, right.followers, source.followers]).toEqual([0, 0, 0]);
+	});
+
+	it("follows its sources from its attachment when followed before it, and lets go of them when detached", async () => {
+		const { source, batch } = await cell();
+		const derive = new Derive([source], ([n]) => n as number, batch);
+		derive.follow();
+		expect(source.followers).toBe(0);
+		derive.attach(
+			(input) => input as Source,
+			() => {},
+		);
+		expect(source.followers).toBe(1);
+		derive.detach(new Error("ended"));
+		expect(source.followers).toBe(0);
+	});
+
+	it("keeps its value when nothing follows it any more, and its next change still marks a derive that read it", async () => {
+		const { source, batch } = await cell();
+		const inner = new Derive([source], ([n]) => n as number, batch);
+		const outer = new Derive([inner], ([n]) => (n as number) * 10, batch);
+		inner.attach(
+			(input) => input as Source,
+			() => {},
+		);
+		outer.attach(
+			(input) => input as Source,
+			() => {},
+		);
+		inner.follow();
+		expect(outer.value).toBe(10);
+		inner.unfollow();
+		batch.commit(() => source.put(2), context);
+		expect(outer.value).toBe(20);
+	});
+});
+
+/** A source with no value until `put`, failing with `fail` (a reader's source before its first run, ERNDL-1242). */
+class Loading extends FramedSource {
+	put(value: JsonValue): void {
+		this.set(value);
+	}
+
+	fail(error: unknown): void {
+		this.failWith(error);
+	}
+}
+
+/** A derive over a source that has no value yet, followed by a subscriber recording its calls, and their batch. */
+function overLoading(compute: (values: readonly unknown[]) => JsonValue = ([value]) => value as JsonValue) {
+	const reports: unknown[] = [];
+	const batch = new Batch(() => {}, undefined);
+	const owner: FramedOwner = { label: "loading", report: () => {} };
+	const source = new Loading(batch, owner);
+	const derive = new Derive([source], compute, batch);
+	derive.attach(
+		(input) => input as Source,
+		(error) => reports.push(error),
+	);
+	const calls: unknown[] = [];
+	derive.subscribe({ advance: (call) => void calls.push(call), end: () => {}, endAfterDelivery: () => {} });
+	return { source, derive, batch, calls, reports };
+}
+
+describe("a derive's availability (ERNDL-1242)", () => {
+	it("over a source with no value has none: nothing reported, no failure call, its start says so", () => {
+		const { derive, calls, reports } = overLoading();
+		expect(derive.start()).toMatchObject({ kind: "none" });
+		expect(() => derive.value).toThrow("read before its first value");
+		expect([calls, reports]).toEqual([[], []]);
+	});
+
+	it("tells a first failure of its source to a subscriber waiting for its first outcome, then the value whole", () => {
+		const { source, derive, batch, calls } = overLoading();
+		void derive.start();
+		const error = new Error("first run failed");
+		batch.commit(() => source.fail(error), context);
+		expect(calls).toEqual([{ kind: "failed", error }]);
+		batch.commit(() => source.fail(new Error("again")), context);
+		expect(calls).toHaveLength(1);
+		batch.commit(() => source.put(2), context);
+		expect(calls[1]).toMatchObject({ kind: "value", value: 2, ops: [["r", 2]] });
+	});
+
+	// Astra, ERNDL-1797 review round 1: read mid-batch, a derive gains a last good value though its frame is a failure
+	// its subscribers were told already.
+	it("opens a watch waiting through its failure when a read mid-batch gave it a last good value", async () => {
+		const { source, derive, batch, calls } = overLoading(([value]) => {
+			if (value === "bad") throw new Error("compute threw");
+			return value as JsonValue;
+		});
+		void derive.start();
+		batch.commit(() => source.fail(new Error("first run failed")), context);
+		let opened: unknown = "pending";
+		const watching = derive.watch(context).then((watch) => {
+			opened = watch.value;
+			return watch;
+		});
+		await delivered();
+		expect(opened).toBe("pending");
+		batch.commit(() => {
+			source.put("good");
+			// Computed now, in the batch: its last good value.
+			expect(derive.value).toBe("good");
+			source.put("bad");
+		}, context);
+		const watch = await watching;
+		expect(watch.value).toBe("good");
+		// The subscriber told the first failure gets no second one.
+		expect(calls.map((call) => (call as { kind: string }).kind)).toEqual(["failed"]);
+		await watch.stop();
+	});
+
+	// Astra, ERNDL-1797 review round 2: a repeated failure after a value tells no subscriber to check again.
+	it("walks none of 50 open watches for 20 repeated failures of its compute after a value", async () => {
+		const Counter = local("app.counter", { version: 1, params: {}, members: { value: int(), write: method(int()) } });
+		const { host } = await loaded((h) =>
+			h.serve(Counter, (_params, self) => {
+				const n = self.writable(0);
+				return {
+					value: self.derive([n], ([v]) => {
+						if (v !== 0) throw new Error("unavailable");
+						return 0;
+					}),
+					write: async (v) => {
+						n.set(v);
+						return null;
+					},
+				};
+			}),
+		);
+		const counter = await host.get(Counter, {}, context);
+		const watches = await Promise.all(Array.from({ length: 50 }, () => counter.value.watch(context)));
+		let probes = 0;
+		for (const watch of watches)
+			Object.defineProperty(watch, "recheck", {
+				get: () => {
+					probes++;
+					return undefined;
+				},
+			});
+		const calls = watches.map((watch) => changesOf(watch));
+		for (let v = 1; v <= 21; v++) await counter.write(v, context);
+		await delivered();
+		expect(calls.every((each) => each.length === 1 && each[0]?.kind === "failed")).toBe(true);
+		expect(probes).toBe(0);
+		await host.close(context);
+	});
+
+	it("tells a first failure of its own compute once its source has a value, and reports it", () => {
+		const error = new Error("compute threw");
+		const { source, derive, batch, calls, reports } = overLoading(() => {
+			throw error;
+		});
+		void derive.start();
+		batch.commit(() => source.put(1), context);
+		expect(calls).toEqual([{ kind: "failed", error }]);
+		expect(reports).toEqual([error]);
+	});
+
+	it("lets go of its last good value once nothing follows it (GC)", async () => {
+		const batch = new Batch(() => {}, undefined);
+		const owner: FramedOwner = { label: "loading", report: () => {} };
+		const source = new Loading(batch, owner);
+		let fail = false;
+		const derive = new Derive(
+			[source],
+			([value]) => {
+				if (fail) throw new Error("compute threw");
+				return { rows: [value as JsonValue] };
+			},
+			batch,
+		);
+		derive.attach(
+			(input) => input as Source,
+			() => {},
+		);
+		const subscriber: Subscriber = { advance: () => {}, end: () => {}, endAfterDelivery: () => {} };
+		derive.subscribe(subscriber);
+		batch.commit(() => source.put("row"), context);
+		const good = new WeakRef(derive.value as object);
+		fail = true;
+		batch.commit(() => source.put("next"), context);
+		// Failed now, it kept its last good value for a watch opened meanwhile; unfollowed, it keeps none.
+		derive.unsubscribe(subscriber);
+		await expectCollected(good);
 	});
 });

@@ -4,9 +4,10 @@
 
 import type { Address } from "../../contracts/index.ts";
 import { ChordError, type FailureCause, isChordError } from "../../data/index.ts";
-import { chordErrorFromJson } from "../../data/internal.ts";
+import { chordErrorFromJson, thrownMessage } from "../../data/internal.ts";
 import type { ReloadReport } from "../../host/index.ts";
 import type { JsonValue } from "../../json.ts";
+import type { LoadedScript } from "../../surfaces/loaded.ts";
 import type { PluginScript } from "../plugins/runtime.ts";
 
 /** An error as it crosses: its message, and a ChordError's code and reason. */
@@ -34,14 +35,20 @@ export type ToWorker =
 	| { readonly kind: "shutdown" }
 	| { readonly kind: "reload"; readonly scripts: readonly PluginScript[] };
 
-/** What a worker sends the server. */
+/**
+ * What a worker runs (`PluginRuntime.runs`): each loaded plugin's name and its script's digest with the plugin
+ * directory its evaluation bound. A `Map` crosses the IPC channel as it is (V8 serialization).
+ */
+export type Runs = ReadonlyMap<string, LoadedScript>;
+
+/** What a worker sends the server. `ready`, `reloaded` and `reload_failed` carry what it runs then. */
 export type FromWorker =
 	| { readonly kind: "started" }
-	| { readonly kind: "ready"; readonly idle: boolean; readonly report: CrossedReport }
+	| { readonly kind: "ready"; readonly idle: boolean; readonly report: CrossedReport; readonly runs: Runs }
 	| { readonly kind: "idle"; readonly idle: boolean }
 	| { readonly kind: "fatal"; readonly error: CrossedError }
-	| { readonly kind: "reloaded"; readonly report: CrossedReport }
-	| { readonly kind: "reload_failed"; readonly error: CrossedError };
+	| { readonly kind: "reloaded"; readonly report: CrossedReport; readonly runs: Runs }
+	| { readonly kind: "reload_failed"; readonly error: CrossedError; readonly runs: Runs };
 
 /** `message` in its envelope, as it goes over the IPC channel. */
 export function envelope(message: ToWorker | FromWorker): { readonly [ENVELOPE]: ToWorker | FromWorker } {
@@ -61,16 +68,25 @@ export function controlOf<M extends ToWorker | FromWorker>(message: unknown): M 
 	return (message as { readonly [ENVELOPE]: M })[ENVELOPE];
 }
 
-/** `error` as it crosses. */
+/** `error` as it crosses; never throws, whatever plugin code threw. */
 export function crossed(error: unknown): CrossedError {
-	if (isChordError(error)) {
-		return {
-			message: error.message,
-			code: error.code,
-			...(error.reason === undefined ? {} : { reason: error.reason }),
-		};
+	return { message: thrownMessage(error), ...crossedCode(error) };
+}
+
+/**
+ * A thrown ChordError's code and reason, each read once, when both reads succeed and give strings: a thrown value may be
+ * a revoked proxy (the `instanceof` throws) or have throwing or non-string getters, and only strings cross.
+ */
+function crossedCode(error: unknown): { readonly code?: string; readonly reason?: string } {
+	try {
+		if (!isChordError(error)) return {};
+		const code: unknown = error.code;
+		const reason: unknown = error.reason;
+		if (typeof code !== "string") return {};
+		return typeof reason === "string" ? { code, reason } : { code };
+	} catch {
+		return {};
 	}
-	return { message: error instanceof Error ? error.message : String(error) };
 }
 
 /** A crossed error as an error again: a ChordError when its code is one, an `Error` otherwise. */
