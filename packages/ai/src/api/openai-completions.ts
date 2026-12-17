@@ -257,6 +257,8 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 			}
 		};
 
+		const idleAbort = new AbortController();
+		let idleTimer: ReturnType<typeof setTimeout> | undefined;
 		try {
 			const apiKey = getClientApiKey(model.provider, options?.apiKey, options?.headers);
 			const compat = getCompat(model);
@@ -288,8 +290,16 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 			if (nextParams !== undefined) {
 				params = nextParams as OpenAI.Chat.Completions.ChatCompletionCreateParamsStreaming;
 			}
+			// The SDK timeout covers only the wait for headers, and gateways keep a stalled SSE
+			// connection open with keep-alive comments, so a silent stream would never end. Abort
+			// when no chunk arrives for timeoutMs; keep-alive comments are not chunks.
+			const armIdleTimer = () => {
+				clearTimeout(idleTimer);
+				if (options?.timeoutMs === undefined || options.timeoutMs <= 0) return;
+				idleTimer = setTimeout(() => idleAbort.abort(), options.timeoutMs);
+			};
 			const requestOptions = {
-				...(options?.signal ? { signal: options.signal } : {}),
+				signal: options?.signal ? AbortSignal.any([options.signal, idleAbort.signal]) : idleAbort.signal,
 				...(options?.timeoutMs !== undefined ? { timeout: options.timeoutMs } : {}),
 				maxRetries: 0,
 			};
@@ -304,6 +314,7 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 			);
 			await options?.onResponse?.({ status: response.status, headers: headersToRecord(response.headers) }, model);
 			stream.push({ type: "start", partial: output });
+			armIdleTimer();
 
 			// Stream state of a tool call, kept off the content block so it never reaches partials: JSON arguments, or
 			// the input of a grammar (custom) tool.
@@ -460,6 +471,7 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 			};
 
 			for await (const chunk of openaiStream) {
+				armIdleTimer();
 				await options?.onProviderStreamEvent?.(chunk, model);
 				if (!chunk || typeof chunk !== "object") continue;
 
@@ -632,7 +644,10 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 				}
 			}
 			output.stopReason = options?.signal?.aborted ? "aborted" : "error";
-			output.errorMessage = formatProviderError(normalizeProviderError(error));
+			output.errorMessage =
+				idleAbort.signal.aborted && !options?.signal?.aborted
+					? `Provider stream timed out after ${options?.timeoutMs}ms without events`
+					: formatProviderError(normalizeProviderError(error));
 			// Some providers via OpenRouter give additional information in this field.
 			// normalizeProviderError already stringifies the parsed body (error.error)
 			// into errorMessage, so only append the raw metadata when it is not already
@@ -643,6 +658,8 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 			}
 			stream.push({ type: "error", reason: output.stopReason, error: output });
 			stream.end();
+		} finally {
+			clearTimeout(idleTimer);
 		}
 	})();
 
