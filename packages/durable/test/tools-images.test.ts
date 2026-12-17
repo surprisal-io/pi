@@ -1,13 +1,12 @@
+// Tests of `read` on images without an image processor and of an image that changes while it is read, EXIF orientation,
+// `imageDimensions`, `toBase64`, and each image processor's Node entry. `read` with each image processor is in
+// tools-images-processors.test.ts (split so that no one file is the suite's slowest).
+
 import { spawnSync } from "node:child_process";
-import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { appendFileSync } from "node:fs";
 import { join } from "node:path";
-import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
-import type { Model } from "@earendil-works/pi-ai";
-import type { ToolDiagnostic, ToolExecutionApi, ToolExecutionResult } from "@earendil-works/pi-durable";
 import { createNodePhotonImages } from "@earendil-works/pi-durable/images/node";
-import { createCodingTools } from "@earendil-works/pi-durable/tools";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { getOrThrow } from "../src/env/index.ts";
 import { NodeExecutionEnv } from "../src/env/node.ts";
 import { exifOrientation } from "../src/images/exif.ts";
@@ -27,8 +26,9 @@ import {
 	webpWithOrientation,
 	withOrientation,
 } from "./image-fixtures.ts";
+import { PROCESSORS } from "./image-processors.ts";
+import { directory, messages, onlyImage, read } from "./tools-images-support.ts";
 
-const directory = mkdtempSync(join(tmpdir(), "pi-durable-images-"));
 let processor: ImageProcessor;
 
 beforeAll(async () => {
@@ -36,8 +36,6 @@ beforeAll(async () => {
 	initPhoton();
 	processor = await createNodePhotonImages();
 });
-
-afterAll(() => rmSync(directory, { recursive: true, force: true }));
 
 /**
  * The environment of a `read` call, with `onRead` seeing each positional read of an opened file, and the largest
@@ -65,46 +63,6 @@ function readEnv(onRead?: (offset: number, length: number) => void) {
 		};
 	};
 	return { env, reads };
-}
-
-/** Run `read` on `bytes` written to `name`, for a conversation whose model takes `input`. */
-async function read(
-	name: string,
-	bytes: Uint8Array,
-	options: {
-		readonly images?: ImageProcessor;
-		readonly input?: readonly string[];
-		readonly resize?: { readonly maxWidth?: number; readonly maxHeight?: number; readonly maxBytes?: number };
-		readonly env?: NodeExecutionEnv;
-		readonly tool?: ReturnType<typeof createReadTool>;
-	} = {},
-): Promise<ToolExecutionResult> {
-	writeFileSync(join(directory, name), bytes);
-	const model = {
-		id: "test",
-		input: options.input ?? ["text", "image"],
-		...(options.resize === undefined ? {} : { inputLimits: { images: { resize: options.resize } } }),
-	} as unknown as Model<never>;
-	const api = {
-		env: options.env ?? new NodeExecutionEnv({ cwd: directory }),
-		output: () => {},
-		diagnostic: () => {},
-		details: async () => {},
-		agent: async () => ({ model: { provider: "test", modelId: "test" } }),
-		models: { getModel: () => model },
-	} as unknown as ToolExecutionApi;
-	const tool = options.tool ?? createReadTool(options);
-	// `read` never parks.
-	return (await tool.execute({ path: name }, api, context)) as ToolExecutionResult;
-}
-
-function messages(result: ToolExecutionResult): string[] {
-	return (result.diagnostics ?? []).map((diagnostic: ToolDiagnostic) => diagnostic.message);
-}
-
-function onlyImage(result: ToolExecutionResult): { data: string; mimeType: string } {
-	expect(result.output).toHaveLength(1);
-	return (result.output as { data: string; mimeType: string }[])[0]!;
 }
 
 describe("read of images, without an image processor", () => {
@@ -194,77 +152,6 @@ describe("read of an image that changes while it is read", () => {
 	});
 });
 
-describe("read of images, with the Photon image processor", () => {
-	it("passes an image that needs no change through untouched", async () => {
-		const png = encode(8, 6, "png");
-		const result = await read("a.png", png, { images: processor });
-		expect(result.output).toEqual([{ type: "image", data: toBase64(png), mimeType: "image/png" }]);
-		expect(onlyImage(await read("a.gif", gif(), { images: processor })).mimeType).toBe("image/gif");
-	});
-
-	it("scales an image down to the maximum size, and says how to map coordinates back", async () => {
-		const result = await read("wide.png", encode(4000, 1000, "png"), { images: processor });
-		const block = onlyImage(result);
-		expect(decodedImage(block.data)).toMatchObject({ width: 2000, height: 500 });
-		expect(messages(result)).toEqual([
-			`Read image file [${block.mimeType}]. Resized from 4000x1000 to 2000x500. Multiply coordinates by 2.00 to map them to the original.`,
-		]);
-	});
-
-	// Multiple full-image encodes can exceed Vitest's 5s default on shared CI runners.
-	it("re-encodes a PNG too large for the byte limit as JPEG at its size, and shrinks it when that is not enough", async () => {
-		const result = await read("big.png", noisyPng(1100, 1100), { images: processor });
-		const jpeg = onlyImage(result);
-		expect(jpeg.mimeType).toBe("image/jpeg");
-		expect(messages(result)).toEqual(["Read image file [image/jpeg]. Converted from image/png to image/jpeg."]);
-		expect(jpeg.data.length).toBeLessThanOrEqual(DEFAULT_IMAGE_LIMITS.maxBytes);
-		expect(decodedImage(jpeg.data)).toMatchObject({ width: 1100, height: 1100 });
-		const tight = { ...DEFAULT_IMAGE_LIMITS, maxBytes: 200_000 };
-		const shrunk = await processor.prepare(noisyPng(2000, 2000), "image/png", tight);
-		expect(shrunk!.data.length).toBeLessThanOrEqual(tight.maxBytes);
-		expect(shrunk!.resized?.from).toEqual({ width: 2000, height: 2000 });
-		expect(shrunk!.resized!.to.width).toBeLessThan(2000);
-	}, 60_000);
-
-	it("keeps at least one pixel on each side of an extreme aspect ratio", async () => {
-		const result = await processor.prepare(encode(6000, 2, "png"), "image/png", DEFAULT_IMAGE_LIMITS);
-		expect(result?.resized).toEqual({ from: { width: 6000, height: 2 }, to: { width: 2000, height: 1 } });
-	});
-
-	it("gives up when not even one pixel fits the byte limit", async () => {
-		const limits = { ...DEFAULT_IMAGE_LIMITS, maxBytes: 8 };
-		expect(await processor.prepare(encode(4, 4, "png"), "image/png", limits)).toBeUndefined();
-	});
-
-	it("keeps a JPEG that must be re-encoded a JPEG", async () => {
-		const result = await processor.prepare(
-			withOrientation(encode(40, 30, "jpeg"), 3),
-			"image/jpeg",
-			DEFAULT_IMAGE_LIMITS,
-		);
-		expect(result?.mimeType).toBe("image/jpeg");
-	});
-
-	it("converts a format providers do not take inline to PNG", async () => {
-		const result = await read("a.bmp", bmp(4, 4), { images: processor });
-		expect(result.output).toMatchObject([{ type: "image", mimeType: "image/png" }]);
-		expect(messages(result)).toEqual(["Read image file [image/png]. Converted from image/bmp to image/png."]);
-	});
-
-	it("reports bytes it cannot decode as an error", async () => {
-		const broken = new Uint8Array([...encode(4, 4, "png").subarray(0, 40)]);
-		const result = await read("broken.png", broken, { images: processor });
-		expect(result).toMatchObject({ output: [], isError: true });
-		expect(messages(result)).toEqual(["broken.png is an image (image/png) that cannot be prepared for the model"]);
-	});
-
-	it("is what createCodingTools({ images }) gives read", async () => {
-		const tool = createCodingTools({ images: processor }).tools?.find((candidate) => candidate.name === "read");
-		const result = await read("b.bmp", bmp(4, 4), { tool: tool as ReturnType<typeof createReadTool> });
-		expect(result.output).toMatchObject([{ type: "image", mimeType: "image/png" }]);
-	});
-});
-
 describe("EXIF orientation", () => {
 	const R: Rgb = [255, 0, 0];
 	const G: Rgb = [0, 255, 0];
@@ -292,27 +179,35 @@ describe("EXIF orientation", () => {
 		8: turn(turn(turn(stored))),
 	};
 
-	for (let orientation = 1; orientation <= 8; orientation++) {
-		it(`turns orientation ${orientation} upright`, async () => {
-			const { rgba, width, height } = blocks(stored, 16);
-			const jpeg = withOrientation(encodeRgba(rgba, width, height, "jpeg"), orientation);
-			const prepared = await processor.prepare(jpeg, "image/jpeg", DEFAULT_IMAGE_LIMITS);
-			const image = decodedImage(prepared!.data);
-			const expected = upright[orientation]!;
-			expect({ width: image.width, height: image.height }).toEqual({
-				width: expected[0]!.length * 16,
-				height: expected.length * 16,
-			});
-			// The colour at the centre of each block, rounded to full channels against JPEG noise.
-			const seen = expected.map((row, by) =>
-				row.map((_, bx) => {
-					const at = ((by * 16 + 8) * image.width + bx * 16 + 8) * 4;
-					return [...image.rgba.subarray(at, at + 3)].map((channel) => (channel > 127 ? 255 : 0));
-				}),
-			);
-			expect(seen).toEqual(expected);
+	describe.each(PROCESSORS)("with the $name image processor", ({ create }) => {
+		let images: ImageProcessor;
+
+		beforeAll(async () => {
+			images = await create();
 		});
-	}
+
+		for (let orientation = 1; orientation <= 8; orientation++) {
+			it(`turns orientation ${orientation} upright`, async () => {
+				const { rgba, width, height } = blocks(stored, 16);
+				const jpeg = withOrientation(encodeRgba(rgba, width, height, "jpeg"), orientation);
+				const prepared = await images.prepare(jpeg, "image/jpeg", DEFAULT_IMAGE_LIMITS);
+				const image = decodedImage(prepared!.data);
+				const expected = upright[orientation]!;
+				expect({ width: image.width, height: image.height }).toEqual({
+					width: expected[0]!.length * 16,
+					height: expected.length * 16,
+				});
+				// The colour at the centre of each block, rounded to full channels against JPEG noise.
+				const seen = expected.map((row, by) =>
+					row.map((_, bx) => {
+						const at = ((by * 16 + 8) * image.width + bx * 16 + 8) * 4;
+						return [...image.rgba.subarray(at, at + 3)].map((channel) => (channel > 127 ? 255 : 0));
+					}),
+				);
+				expect(seen).toEqual(expected);
+			});
+		}
+	});
 
 	it("reads big- and little-endian JPEG EXIF, after an APP0 segment, and 1 when absent or out of range", () => {
 		const jpeg = encode(2, 2, "jpeg");
@@ -400,7 +295,14 @@ describe("toBase64", () => {
 	});
 });
 
-describe("createNodePhotonImages", () => {
+describe.each(PROCESSORS)("the $name Node entry", ({ create }) => {
+	let inThread: ImageProcessor;
+
+	beforeAll(async () => {
+		// In a worker thread, the default.
+		inThread = await create();
+	});
+
 	it("prepares in a worker thread, leaving the event loop free", async () => {
 		const photo = noisyPng(3000, 2000);
 		const prepareOn = async (images: ImageProcessor): Promise<number> => {
@@ -422,27 +324,44 @@ describe("createNodePhotonImages", () => {
 			}
 			return longest;
 		};
-		const inline = await prepareOn(await createNodePhotonImages({ worker: false }));
-		const threaded = await prepareOn(processor);
-		expect(inline).toBeGreaterThan(200);
-		expect(threaded).toBeLessThan(100);
-	}, 60_000);
+		const inline = await prepareOn(await create({ worker: false }));
+		const threaded = await prepareOn(inThread);
+		// pi-images takes under 0.2 s for it, Photon about a second: the thread's gap is a fraction of either.
+		expect(inline).toBeGreaterThan(100);
+		expect(threaded).toBeLessThan(inline / 2);
+	});
+
+	it("keeps the caller's bytes whatever holds them: a Buffer, a pooled Buffer, a Uint8Array", async () => {
+		const png = encode(8, 6, "png");
+		// Buffer.alloc() has memory of its own; a small Buffer.from() is a view into Node's shared pool, beside others.
+		const own = Buffer.alloc(png.length);
+		own.set(png);
+		const pooled = Buffer.from(png);
+		const neighbour = Buffer.from(png);
+		const inputs = [own, pooled, png.slice()];
+		for (const input of inputs) {
+			expect((await inThread.prepare(input, "image/png", DEFAULT_IMAGE_LIMITS))?.mimeType).toBe("image/png");
+			expect(new Uint8Array(input)).toEqual(png);
+		}
+		expect(neighbour.buffer).toBe(pooled.buffer);
+		expect(new Uint8Array(neighbour)).toEqual(png);
+	});
 
 	it("gives the same result as the calling thread, and keeps the caller's bytes", async () => {
-		const png = noisyPng(1100, 1100);
+		// Over the byte limit, so re-encoded as JPEG: the path of a 1100x1100 noisy PNG under the default limits, without
+		// its seconds of encoding.
+		const png = noisyPng(300, 300);
+		const limits = { ...DEFAULT_IMAGE_LIMITS, maxBytes: 200_000 };
 		const copy = png.slice();
-		const threaded = await processor.prepare(png, "image/png", DEFAULT_IMAGE_LIMITS);
-		const inline = await (await createNodePhotonImages({ worker: false })).prepare(
-			png,
-			"image/png",
-			DEFAULT_IMAGE_LIMITS,
-		);
+		const threaded = await inThread.prepare(png, "image/png", limits);
+		const inline = await (await create({ worker: false })).prepare(png, "image/png", limits);
+		expect(threaded?.mimeType).toBe("image/jpeg");
 		expect(threaded).toEqual(inline);
 		expect(png).toEqual(copy);
-	}, 60_000);
+	});
 
 	it("prepares concurrent images, and starts a new worker after the idle one exited", async () => {
-		const images = await createNodePhotonImages({ idleMs: 10 });
+		const images = await create({ idleMs: 10 });
 		const results = await Promise.all([
 			images.prepare(bmp(4, 4), "image/bmp", DEFAULT_IMAGE_LIMITS),
 			images.prepare(encode(4000, 1000, "png"), "image/png", DEFAULT_IMAGE_LIMITS),

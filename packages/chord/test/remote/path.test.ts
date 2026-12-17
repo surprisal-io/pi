@@ -69,6 +69,17 @@ describe("a path", () => {
 		expect(log).toEqual(["a@1", "b@1"]);
 	});
 
+	it("tells its route of a placement nothing was attached after as a last release, only while it has no holder", () => {
+		const events: string[] = [];
+		const path = new Path((event) => events.push(event.kind));
+		path.unused();
+		const a = holder("a", []);
+		path.attach(a);
+		path.unused();
+		path.detach(a);
+		expect(events).toEqual(["released", "attached", "released"]);
+	});
+
 	it("says what changed: a holder attached without a link, a drop, the last release; fails its holders waiting", () => {
 		const events: string[] = [];
 		const failed: string[] = [];
@@ -225,5 +236,29 @@ describe("a gated path (slice 14 §2.3)", () => {
 		// Not held on the lost link (its fence was pending): not told of the drop twice, held on the next at once.
 		path.connected(link("2"));
 		expect(log).toEqual(["a@1", "a denied", "a admitted", "a denied", "a admitted", "a dropped", "a@2"]);
+	});
+
+	it("tells that a denial released a holder on the current link until its fence holds it again or the link is lost", () => {
+		const { fences, path, made, link } = gated(new Set(["a", "b"]));
+		const [a, b] = [made("a"), made("b")];
+		path.attach(a);
+		path.attach(b);
+		const [first, second] = [link("1"), link("2")];
+		path.connected(first);
+		path.withhold(a, denied);
+		// Released on the link while denied, and still while its fence waits; never for another link or holder.
+		expect([path.releasedOn(a, first), path.releasedOn(a, second), path.releasedOn(b, first)]).toEqual([
+			true,
+			false,
+			false,
+		]);
+		path.forward(a);
+		expect(path.releasedOn(a, first)).toBe(true);
+		fences[0]!();
+		expect(path.releasedOn(a, first)).toBe(false);
+		path.withhold(a, denied);
+		path.disconnected(first);
+		path.connected(second);
+		expect([path.releasedOn(a, first), path.releasedOn(a, second)]).toEqual([false, false]);
 	});
 });

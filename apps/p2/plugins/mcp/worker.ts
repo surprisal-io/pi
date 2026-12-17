@@ -7,13 +7,13 @@
 // for the model. No MCP process or credential is ever in a worker.
 
 import { setTimeout as sleep } from "node:timers/promises";
-import { type ConversationId, type Extension, type Harness, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import { type Extension, type Harness, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import {
 	type Context,
 	type Ctx,
 	contribute,
 	defineFacet,
-	expectVariant,
+	expectGranted,
 	isChordError,
 	type Location,
 	type Ref,
@@ -37,7 +37,7 @@ import {
 	workerOf,
 } from "@p2/app/v1/worker";
 import { Subagents } from "../subagents/contract.worker.ts";
-import { Mcp, PROJECT_FILE_MAX_CHARS, type ProjectFile } from "./contract.ts";
+import { MCP_WORKER, Mcp, PROJECT_FILE_MAX_CHARS, type ProjectFile } from "./contract.ts";
 import {
 	createMcpExtension,
 	EMPTY_MCP_EXTENSION,
@@ -67,7 +67,7 @@ function mcpWorker(self: StoreSelf): void {
 	const locate: McpLocate = (conversationId, read, context) =>
 		harness().environments.locate(conversationId, context, read);
 	const call: McpCall = (request, context) =>
-		worker().root((ctx) => expectVariant(view, "worker").call(request, ctx), context);
+		worker().root((ctx) => expectGranted(view, ...MCP_WORKER).call(request, ctx), context);
 	// Code mode switched off or not loaded: the tools would be unreachable, so `tool_search` loads them, as pi falls back.
 	const reach = self.derive(
 		[self.registry(ExtensionSwitches)],
@@ -103,7 +103,7 @@ async function offerTools(
 	create: (offer: McpOffer) => Extension,
 	ctx: Ctx,
 ): Promise<void> {
-	const members = expectVariant(view, "worker");
+	const members = expectGranted(view, ...MCP_WORKER);
 	const servers = await members.servers.watch(ctx);
 	try {
 		const leases = await members.leases.watch(ctx);
@@ -188,7 +188,7 @@ function leaseLocations(
 				const { environments, durable } = harness();
 				const locations = await workLocations(durable, environments, durableContext(ctx));
 				const projects = await projectFiles(locations, environments, durableContext(ctx));
-				await expectVariant(view, "worker").setLocations({ locations, projects }, ctx);
+				await expectGranted(view, ...MCP_WORKER).setLocations({ locations, projects }, ctx);
 			} catch (error) {
 				if (signalOf(ctx).aborted) return;
 				if (isChordError(error, "forbidden")) {
@@ -213,24 +213,22 @@ function leaseLocations(
 	});
 }
 
-/** Every distinct location the session's conversations work at: the main one's and active subagents'. */
-async function workLocations(
-	durable: Harness,
-	environments: ExecutionEnvironments,
+/**
+ * Every distinct location the session's conversations work at: the main one's, and the own locations of active
+ * subagents, read from the registry once. Subagents without one follow the session (`placeSubagents`), so they add
+ * nothing and cost no lookup: a session with hundreds of subagents locates one conversation per commit, not each.
+ */
+export async function workLocations(
+	durable: Pick<Harness, "snapshot">,
+	environments: Pick<ExecutionEnvironments, "locate">,
 	context: Context,
 ): Promise<Location[]> {
 	const registry = await durable.snapshot(Subagents, ROOT_CONVERSATION_ID, context);
+	const locations: Location[] = [await environments.locate(ROOT_CONVERSATION_ID, context)];
 	// Archived subagents rest until a send restores them (a commit); one-shot agents always follow the session.
-	const ids: ConversationId[] = [
-		ROOT_CONVERSATION_ID,
-		...Object.values(registry?.agents ?? {})
-			.filter((agent) => !agent.archived)
-			.map((agent) => agent.conversationId),
-	];
-	const locations: Location[] = [];
-	for (const id of ids) {
-		const location = await environments.locate(id, context);
-		if (!locations.some((known) => sameLocation(known, location))) locations.push(location);
+	for (const agent of Object.values(registry?.agents ?? {})) {
+		const location = agent.archived ? undefined : agent.location;
+		if (location && !locations.some((known) => sameLocation(known, location))) locations.push(location);
 	}
 	return locations;
 }

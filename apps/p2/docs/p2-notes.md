@@ -33,7 +33,7 @@ P2_FAKE=1 npm start          # http://127.0.0.1:8788, data in ~/.pi/p2
 | `P2_IDLE_MS` | `300000` | idle time before a session worker stops |
 | `P2_PROVIDER`, `P2_MODEL` | unset | default model for new sessions after settings.json's `defaultModel` (both or neither; Pi Mobile's `PI_MOBILE_PROVIDER`/`PI_MOBILE_MODEL` work too) |
 | `P2_RADIUS` | unset | `0`: disable the outbound Radius brain connection even when signed in |
-| `PI_RADIUS_GATEWAY` | production Radius | gateway selected by `npm run radius:login` |
+| `PI_RADIUS_GATEWAY` | production Radius | gateway selected by `npm run radius:login`; `https:` only, plain HTTP for loopback (`secureRadiusGateway`: the owner's tokens go there) |
 | `P2_TERMINAL_DAEMON` | unset | optional local pi-env daemon binary; otherwise use packages/env release/development builds |
 
 - **Web UI** (Chord's web surface, slice 11; `src/hosts/server.ts`, `src/hosts/web.ts`): `webSurface` with
@@ -61,8 +61,8 @@ P2_FAKE=1 npm start          # http://127.0.0.1:8788, data in ~/.pi/p2
   another plugin's files (each plugin's script holds its own copy of a file it imports from another plugin):
   `plugin-practices.md`. The TUI launcher still polls `/__p2_tui` (p2's own TUI bundle). There is no Vite,
   source-module server or `index.html`.
-- **Radius Cloud Brain** (`scripts/cloud-bundle.ts`, `.github/workflows/p2-cloud-bundle.yml` after CI passes on main;
-  the R2 bucket `pi-ui` under the commit's full SHA, served by Radius under `/pi/ui/`): a static page built with
+- **Radius Cloud Brain** (`scripts/cloud-bundle.ts`, run by hand; uploaded to the R2 bucket `pi-ui` under the
+  commit's full SHA, served by Radius under `/pi/ui/`): a static page built with
   Chord's builders as a p2 page is (`buildBase`, the plugins' web scripts registered with `registeredSource`,
   `pageBootstrap`), written as one script (the bootstrap, the plugins, the base bundle) and one stylesheet, assets
   under `/pi/ui/<sha>/assets/`. `main.tsx` sees Radius's `data-pi-bootstrap` on `#root`: it connects to its Chord URL
@@ -141,6 +141,10 @@ Use a temporary `P2_DATA_DIR` and a different `PORT` for experiments.
   ones with no viewer, without resubmitting inputs; Durable resumes committed work and browsers reconnect.
   Detached terminals remain running. A crash or startup error is not retried automatically: fix the source,
   inspect Logs, then request another restart. The CLI waits for replacement readiness and reports startup failure.
+  No command has a deadline (a slow start on a loaded machine or a phone is no failure): a reload waits for its
+  result, a restart for the new server's readiness, each until the server answers or exits; Ctrl-C ends the CLI's
+  wait. One reload runs at a time and none during a restart; a restart is always taken: it ends a waiting command
+  (its server exits) and an older restart (which starts nothing), so it stays the way out of a server that hangs.
 - **Supervisor controls:** `kill -USR2 "$P2_DEV_SUPERVISOR_PID"` is still an explicit graceful restart, with an
   owner notice. Stop the supervisor with SIGTERM/SIGINT. The running set is in memory and is lost if the supervisor
   dies. Supervisor/package/dependency/environment changes require relaunching `npm run dev`; a supervisor already
@@ -320,8 +324,9 @@ Node 26 (`~/.local/bin/node26`).
 
 - **Unit:** `testHost` in `test/p2/helpers.ts` loads facets into a bare host: the server by default, or
   `{ address: Session({ id }), kind: "worker" }`. It serves the base registries of its kind (and, for a server, the
-  `ServerNatives`, with no workers unless `server` gives some). Stubs are `[Contract, membersOrFactory]`; a factory
-  returns a flat shape (`{ variant, ...members }`), gets `self.state(initial)` for an in-memory state member (a
+  `ServerNatives`, with no workers unless `server` gives some). Stubs are `[Contract, membersOrFactory, grants?]`
+  (`grants`: the ticks a contract with ticks grants, a list or a function of the principal); a factory
+  returns the members, flat, gets `self.state(initial)` for an in-memory state member (a
   `Cell` with `replace`/`change` the test drives) and may return nothing from a method (`null` is sent). Natives a
   facet reads (`harnessOf`, `workerOf`, a plugin's single-native registry) come from `workerFacet({ harness, worker,
   host })` and `nativeFacet(R, value)`. `root(fn)` runs as `principal`; `client(principal)` is a memory-linked client
@@ -341,7 +346,7 @@ Node 26 (`~/.local/bin/node26`).
   Generated test plugins need a `package.json` and may not use top-level await (a facet declares synchronously).
 - **Chord in tests:** tests import Chord only through `test/p2/helpers.ts` and the plugin API (`@p2/app/v1`).
   References are held (`host.hold(T, params, TEST)`; `TEST` is the background context) and awaited with
-  `whenLive(ref)`; `holdIn(host, T, params, variant)` returns one live in `variant`; `failureOf(ref)` waits for a
+  `whenLive(ref)`; `holdWith(host, T, params, ...members)` returns one live with those given members; `failureOf(ref)` waits for a
   failure or end (a type nobody serves leaves a hold waiting). Every method call takes a context.
 - **Live state:** `until(watchable, predicate)` follows a state member, derive or registry value until the predicate
   holds; `settled(watchable)` returns a defined value after 25 ms without changes. `expectChord(promise, code)`
@@ -438,9 +443,15 @@ p2 runs on Chord v2 (`packages/chord`, `docs/design.md` there); the port's notes
   of what it indexed, not session data).
 - **References:** `host.hold(T, params, ctx)` gives a reference at once (loading, live, failed, ended);
   `ctx.get`/`host.get` one once live. UIs use `src/runtime/refs.ts`: `follow` (a value with its current one first),
-  `followRegistry`, `whenLive`, `statusOf`, `liveIn(ref, ...variants)` (`HeldIn`), `UI_LINGER`. A held reference's
-  variant may be `undefined` until it binds, so `inVariant`/`expectVariant` do not narrow it: use `liveIn`.
-- **Objects and state:** factories declare state with `defineState` (`defineTypedState` where pi-schema's optional
+  `followRegistry`, `whenLive`, `statusOf`, `live(ref)`, `liveWith(ref, ...members)` and `kept`/`keptWith` (types
+  `RefWith`, `With`), `withHeld`/`withGranted`, `UI_LINGER`. A reference's given members (those a contract's ticks
+  give, Chord D149) have two states: until the reference was first live, every given member's handle is there (so a
+  factory can wire a dependency's members before it binds), though nothing is granted yet (`granted` is empty); once
+  it was live, a given member
+  is there only while its binding granted it, else `undefined` (also while it loads again or failed: the last
+  binding's grant holds). So test `granted`, never the member's presence: `liveWith`/`keptWith` do (they return
+  `undefined` before the first binding); a worker that knows its grant uses `expectGranted`.
+- **Objects and state:** factories declare state with `defineDocument` (`defineTypedDocument` where pi-schema's optional
   fields are not JSON to TypeScript) and change it with `change(fn, ctx)`; derived members are `self.derive`; a
   `self.writable` is exposed through a derive. Natives (a Durable Harness, a database, a socket) are `self.open`
   values; another object reaches one through a single-native registry (`serveNative`, `nativeOf`): `WorkerProcess`
@@ -466,7 +477,56 @@ p2 runs on Chord v2 (`packages/chord`, `docs/design.md` there); the port's notes
   version as the base, verbatim, so old bundles' fingerprints match) and give the provider an `accepts` table mapping
   current state and results back (`Sessions` v3/v4, `Catalog` v2/v3, `SessionTree` v1/v2, `Envs` v1/v2;
   `test/p2/contract-versions.test.ts` binds the released declarations). Without it, old clients wait unbound
-  (`contract_mismatch`) until they reload.
+  (`contract_mismatch`) until they reload. Exception: grantable members replaced variants (Chord slice 15, commit
+  `43bb1900c`), and versions declared with variants cannot be declared any more, so every remote contract restarted
+  as a new base then (version bumped, no `accepts`); clients from before reload once. `Catalog` (local) kept its
+  history. Ticks replaced grantable members and flags (Chord D149, ERNDL-1304): every remote fingerprint changed and
+  Chord's protocol went to 4, so clients from before are refused at their `hello` and reload once; versions were not
+  bumped.
+
+### Plugins written before ticks (migration, Chord D149)
+
+A contract's `grantable(...)` marks and `flags` go; it declares `ticks`, and its admission grants tick names:
+
+| Before | After |
+| --- | --- |
+| `methods: { set: grantable(method(A)) }` | `methods: { set: method(A) }, ticks: { owner: { gives: ["set"] } }` (a tick per audience its admission computes; a tick is named unlike every member) |
+| `flags: { export: label }` | `ticks: { export: { label } }` (a tick that gives nothing) |
+| `admit: grantBy((principal) => (isOwner(principal) ? ["set"] : []))` | `admit: grantBy((principal) => (isOwner(principal) ? ["owner"] : []))`: `grantBy` takes `TickName<C>` |
+| `GrantableName<C>` | `TickName<C>` (what an admission grants), `GrantedName<C>` (the ticks and the members they give) |
+| `ref.granted.has("set")` | unchanged: `granted` holds the granted ticks and the members they give |
+| stub `[C, members, ["set"]]` (tests) | `[C, members, ["owner"]]`: a stub grants ticks |
+
+### Plugins written before grantable members (migration)
+
+Plugins outside `apps/p2/plugins` (a user plugin root, `<P2_DATA_DIR>/plugins`) built against the variant API no
+longer load: `remote(...)` refuses a `variants` key, so the plugin is not served while the rest of p2 starts and runs
+(tried 2026-11-25: the server logged nothing about it at startup; its objects just wait, "is not served here"). No
+compatibility shim (e.g. `withHeld(ref, "owner", action)` taking the old string): the contract itself must change,
+so every such plugin is edited anyway, and a shim would only keep half-ported code alive. Replacements:
+
+| Before | After |
+| --- | --- |
+| `variants: { owner: { state, methods, events } }` (one variant) | `state`, `methods`, `events` at the top of `remote(...)`; bump `version` |
+| several variants (`owner`/`guest`, `reader`/`editor`) | one shape; the members only some callers get are given by ticks (`ticks: { owner: { gives: [...] } }`, the ticks table above) |
+| factory returning `{ variant: "x", members: M }` | return `M` |
+| (several variants) factory branches per principal | serve with `{ admit: grantBy((principal, params) => [ticks]) }`; the factory is `(params, principal, admitted, self)`; a state or event member a tick gives is returned as a builder `() => watchable`; a branch returns `notGranted` (or `...ungranted([names])`) for the given members its principal never gets |
+| `evolve(C, (e) => e.addMethod("owner", "m", A, R))` | `evolve(C, (e) => e.addMethod("m", A, R))` (no variant argument); an `accepts` table is flat: `state: { member: map }` |
+| `liveIn(ref, "owner")` for a one-variant contract | `live(ref)` |
+| `liveIn(ref, "editor")` (a variant with more members) | `liveWith(ref, "member", ...)` (narrows to those members) |
+| `keptIn(ref, ...)` | `kept(ref)` / `keptWith(ref, "member", ...)` |
+| `withHeld(ref, "owner", action)` | `withHeld(ref, action)`; with a variant's members: `withGranted(ref, ["member"], action)` |
+| `expectVariant(ref, "worker")` | `ref` for a one-variant contract; else `expectGranted(ref, "member", ...)` |
+| `ref.variant === "owner"` | `ref.granted.has("member")` (or `liveWith`) |
+| `HeldIn<C, "v">`, `RefIn<C, "v">`, `Held<C>` | `RefWith<C, "member" \| ...>`, `Ref<C>` |
+| `useObject(T, params, { variant: "owner" })` | `liveWith(useObject(T, params), "member")` (or `live(...)`) |
+| `useVariant(ref, v)` (Chord React), `scope.variant(ref)` (Chord TUI) | `useLive(ref)`, `scope.live(ref)` with `granted` |
+| stub `[C, () => ({ variant: "x", ...members })]` (tests) | `[C, () => members, grants?]` (`grants`, tick names, for a contract with ticks) |
+
+Find the sites with `grep -rnE "variants:|variant:|liveIn|keptIn|expectVariant|inVariant|useVariant|HeldIn|RefIn|withHeld\([^,]+, \"" <root>`.
+The owner's device root (`/data/data/com.termux/files/home/.pi/p2/plugins`) has `calendar`, `context-reminder` and
+`mail` (2026-11-25); slayer has no user plugins. Migrate them after this merge reaches the device's p2, then
+`reload_plugins`.
 
 ## Radius and port forwards
 
@@ -500,6 +560,16 @@ npm start
   from the relayed requests' shell origin (`radius.json` `shellPage`; one saved in the older `/pi/brains/…` form is
   read in the current one). People a session is shared with by email get `<shell page>/s/<session>`. The shell names
   the organization by its slug once it opens; a kept link names it by ID, which a slug change leaves valid.
+- **Invites** (share links through Radius): without a tunnel host a link's own URL reaches nobody, so copying it
+  (`ShareInvite`, `Shares.invite`) asks Radius for an invite to it (`ShareInviters`, `RadiusBrain.invite`):
+  `<brain origin>/__join#<token>`, which anyone may open for as long as the owner picked when copying (15 minutes, 1
+  hour, 1 day or 7 days; `INVITE_DURATIONS`). Resetting the link withdraws its invites at Radius too
+  (`ShareInviter.withdraw`). Radius keeps only the token's hash (gateway `servers/guests.ts`). Redeeming it gives the
+  browser a guest cookie of Radius naming an admission with a 10-minute lease; the brain gets it as the guest header
+  (`RequestOrigin.relayGuest`), the join page (`/join/radius`) makes the admission ID the guest's ID (no p2 cookie),
+  and the brain renews the leases of guests whose page is open (`Shares.admissions`, every 3 minutes and on change). A
+  guest who left lapses within a lease and needs a new invite; resetting the link or removing the guest ends their
+  access at once as before. Test: `radius.test.ts` ("invites").
 - The worker's root-only `ports` tool has `list/open/close`, fixes owner/peer attribution at its calling assistant
   entry, and denies guest/unattributed turns. It lists every forward and explicitly names all public endpoints,
   asks the model to obtain confirmation before publishing. As in Pi Mobile (67cdb4ca4) it may change or close any
@@ -508,10 +578,40 @@ npm start
   removes any archived-session forwards left by an interrupted archive. A remote-environment session cannot open
   (mobile's message names the env); list and close work. The transcript shows mobile's `ports` card (summary,
   **Open … →** / **Public link →** from `details.forward`).
+- **Radius machines' forwards** (`plugins/ports/machine-forwards.ts`): a session working on a Radius machine
+  (`envs.json` type `radius`, [guide](remote-envs.md#radius-machines)) opens and closes forwards on that machine: its
+  agent keeps them and Radius relays their origins to it, so `ports` there talks to the agent (`forwards`,
+  `forwardSet`, `forwardRemove`) over the server's connection to it (`EnvManager.agentRequest`), with the same
+  one-forward-per-port rule (the owner's `machineAdd` too); its forwards carry the tag `{ p2: <radius.json serverId>,
+  session }`. A list and the write after it run in `EnvManager.withAgent`, one at a time per machine. `Ports` v4 adds
+  the owner's `machine`, `machineAdd`, `machineRemove`, `machineSetPublic` (the Ports sheet's section per machine; the
+  changes answer with the list, so the sheet's guesses settle on it). An archive records the session in
+  `p2.ports-machine-cleanups` (in memory), one entry per Radius machine; a routine removes its tagged forwards and keeps
+  the entries a machine could not take, logging the failure instead of throwing (a throwing routine is retried and
+  reported every minute, and a machine removed from Radius never succeeds); they are tried again at the next archive.
+  Entries of machines no longer in `envs.json` are dropped. SSH environments and sandboxes still refuse `open`.
 - `test/p2/ports.test.ts` covers persistence, validation, ownership, fake-provider tool calls, reload, guest denial
   and archive cleanup. `test/p2/radius.test.ts` uses only a disposable localhost fake gateway/relay: remote-owner
   admission and provider access, HTTP credit in both directions, congestion, forwards, redirects, WebSockets,
   unavailable ports and anonymous public/private gates. All listeners use port 0 and private temporary data.
+
+### Machines through Radius
+
+A Radius machine (`envs.json` `{ "type": "radius", "server" }`, [guide](remote-envs.md#radius-machines)) is reached
+through the same client channel the TUI launcher uses: `radiusClientChannel` in `src/runtime/radius-client.ts` opens
+`/v1/servers/<server>/connect` with `pi-server.client.v2`, here with the owner credential of the data directory's
+`radius.json` (`ownerRadiusAccess`, one per data directory and process: read at every connect, refreshed in memory,
+never written: Radius does not rotate refresh tokens, and the brain saves its own). The brain, the TUI launcher and the
+owner access share one refresh implementation (`radiusCredentials`). The channel's first message is the head `{ type: "pi-env", token }`;
+then it carries pi-env's byte stream (`Connection`'s `transport` option in packages/env). The agent, not this server,
+answers it, so the brain plays no part: it works with `P2_RADIUS=0`. Every machine of the owner at Radius is an
+environment: the server lists them with the same credential (`plugins/envs/radius-machines.ts`; at start, every five
+minutes and on `refreshMachines`) and keeps envs.json's Radius entries equal to the listing (`syncMachineEnvs` in
+`config.ts`; an entry sessions use outlives its machine's removal). Deleting one removes the machine at Radius first.
+`Envs` v5 adds the `machines` state (the last listing), `refreshMachines`, `enroll` and `install` (the agent installed
+over an SSH environment, re-enrolling one installed before; its `notes`, `service` and `linger` decide when the sheet
+offers the switch); pages built with v4 still bind, see no Radius machines, and may not save over or delete one (their
+calls carry `withoutRadius`).
 
 ### TUI through Radius
 
@@ -729,7 +829,7 @@ locked; anyone else `forbidden`. The Traces view kind (a pane: search by the fir
 a window; traces newest first, more by cursor; one trace as a span tree on its timeline with attributes, events and
 links that open their trace; list or trace on narrow panes, side by side from 620px), also a Settings section (a trace
 a layer of the sheet) and the command "Show traces" (owners). The agent's code-mode tools, namespace `telemetry`
-(`telemetry_find_traces`, `telemetry_get_trace`: `renderTrace` text and the spans, `telemetry_find_metrics`;
+(`telemetry__find_traces`, `telemetry__get_trace`: `renderTrace` text and the spans, `telemetry__find_metrics`;
 `locked: "never"`; deferred: the code-mode section names the namespace only, `describeNamespace("telemetry")` gives
 the declarations, so they take no place from the tools the agent uses all the time). Test: `telemetry-traces.test.ts`. Cost: Chord's (§30): a span per
 call, hold, method, relay and activation; nothing is measured or walked for it. The TUI records nothing. Test:
@@ -933,8 +1033,33 @@ call, hold, method, relay and activation; nothing is measured or walked for it. 
   - **Methods:** `create` (one place), `rename`, `locate` (a place becomes the first, replacing that machine's),
     `move` (before another project; null: the end), `archive` (archives every live session of it through
     `SessionOperations.archive`, then marks it with those sessions), `restore` (restores those still archived, then
-    puts the project after the live ones), `remove` (the project and its memberships; no session goes), `assign`
-    (`null` leaves the project; refused for one not live).
+    puts the project after the live ones), `remove` (the project and its memberships; no session goes, its
+    coordinator is archived), `assign` (`null` leaves the project; refused for one not live and for a coordinator
+    leaving its project).
+  - **Coordinators** (owner, 2026-12: a project is a session too, not only a folder): each project may have one
+    coordinator session that starts, steers, stops and archives the project's sessions (sessions, never subagents) and
+    does no work itself. A third table, `project_coordinators` (project → session, index by session; a rename moves the
+    row). `ProjectService` 3 (`evolve` of the released 2, which is still served: `accepts` without mappings, as its
+    members did not change) adds `coordinators` and `open`: the first open of a live project chooses the session ID and
+    joins it to the project in one transaction, then makes its row at the project's default place with the default
+    model, titled "Project coordinator" (no project name: a rename would leave it behind); a failed make (a crash, a
+    missing folder) makes the same session on the next open; later opens restore it when archived. `open`, `archive`,
+    `restore` and `remove` run one at a time (each reads the catalog, waits for session operations, then writes; an
+    open's session made in between would otherwise stay live in an archived or deleted project). It is a member like any
+    other, so archiving and restoring the project archive and restore it. `ProjectCoordinators` (owner) serves the map
+    and `open`; `CoordinatedProject` gives a worker the project its session coordinates as state (null for none or a
+    stale generation). Workers learn whether they are one from their start data (`WorkerInitValues` key
+    `projectCoordinator`); then `worker.ts` sets the main conversation's `tools` and `modelTools` to conversations,
+    codemode and the history tools at each start, holds `CoordinatedProject` and adds the `project-coordinator` prompt
+    section, which names the project as that state says (a rename shows at the next request, no call per request). Any
+    other session clears exactly that tool list at its start: a former coordinator (its project deleted, then the
+    session restored) and a copy of one (`/clone`, `/fork`) get the defaults back. The conversations tool: a
+    coordinator's `create` without a project or cwd starts at its project's default place (its machine, or `env`'s
+    place); with a cwd it starts there; either way the session joins the coordinator's project as it is once the
+    session exists (renamed meanwhile: the new name; deleted: none). Others get "create needs either a project or a
+    cwd". `list` puts a coordinator's own project's sessions first (only 200 are listed). Rollup scripts never see
+    coordinators (as the Familiar). Not the Familiar: that stays separate. The TUI lists coordinators as ordinary
+    sessions. Tests: `project-coordinators.test.ts`, the coordinator case in `ui-sidebar.test.ts`.
   - **Membership** is explicit, never derived from a path (after the import): written by `Projects.assign` (the
     new-session screen's project and a project's "+", once the session exists; the TUI's project rows, before
     `Sessions.create`; the web sidebar's Move to project… and drag and drop) and by copies: the sessions plugin's
@@ -1020,7 +1145,9 @@ call, hold, method, relay and activation; nothing is measured or walked for it. 
     conversation, selected while that shows (the label's hit area covers the row: the label is not positioned, so its
     `::after` is laid out on the row). Its subagents and one-shot agents (the most recently active first) are below it,
     shown or hidden only by its chevron (`Toggle`, a button after the label; showing a subagent shows them), archived
-    subagents behind an "N archived" row. Its `/tree` branches are not listed (the tree panel has them, docs/tree.md).
+    subagents behind an "N archived" row (their ages and failures are what the worker last read: it reads an archived
+    subagent's newest entry and live document only once it writes entries, and the server keeps the details it has for
+    an archived child reported without them, `ChildStore.report`). Its `/tree` branches are not listed (the tree panel has them, docs/tree.md).
     A rollup's name is a link to its list, its chevron a `Toggle` after it; a collapsed rollup lists nothing ("No
     activity" is for an open one). Rows start and end on the bars' icon line (`--nav-edge`, style.css). An open session
     is selected in one place: where this tab opened it from (per session, in sessionStorage), else the first place it
@@ -1067,6 +1194,16 @@ call, hold, method, relay and activation; nothing is measured or walked for it. 
     after. Tests: `sidebar-model.test.ts`,
     `run-state.test.ts`, `sidebar-settings.test.ts`, `ui-sidebar.test.ts`, the scoped search in `search.test.ts`,
     list links in `foreign-requests.test.ts`.
+  - **A project's row is its coordinator** (`Sidebar.tsx` `GroupItem`, `web.tsx`): the owner's sidebar holds
+    `ProjectCoordinators`; in the built-in Projects rollup only (a rollup made from code may target a project with a
+    group's "+" without the group being it), a project's name opens its coordinator (a link to it while it is live;
+    otherwise `open`, which makes or restores it: the row says "Opening…" meanwhile, one open per project, and the page
+    goes there only if the reader has not navigated since), the chevron after the name (`Toggle`, `.group-toggle`)
+    shows or hides the sessions. The row is selected while the coordinator shows, its folder framed while it works
+    (`IconMarker`), bold with a dot for its unread answer. Live projects' coordinators are left out of every rollup and
+    list page (one restored on its own while its project is archived shows in no project, as any member does then; its
+    `create` without a cwd is refused), and the sections and every owner's list page wait for the map. Delete project… counts the project's sessions without
+    its coordinator and says the coordinator is archived; an open coordinator gives way to the new-session screen first.
   - **Project commands and drag and drop** (`project-commands.tsx`, `sidebar/drag.ts`, owner): a project's group row
     is the command menu's target `project` (hovered or focused; a long press; its ⋯, shown on hover with a fine
     pointer, hidden on touch screens, opens the menu on it, `openCommandMenu`): Rename project… (the query is the new
@@ -1254,7 +1391,7 @@ call, hold, method, relay and activation; nothing is measured or walked for it. 
 - **Elanor** (Earendil's design system): `@earendil-works/elanor-react`, `design-tokens` and `elanor-fonts` from npm
   (`elanor-react` brings `elanor-icons-react`, and Base UI). The repository's `.npmrc` exempts `@earendil-works/*`
   from its two-day `min-release-age`, so a new Elanor release installs at once.
-  `src/web/elanor.css` loads the fonts (Mallos Serif, Commit Mono), the pi brand's tokens and the components' styles,
+  `src/web/elanor.css` loads the fonts (Niphra Sans, Serif and Mono), the pi brand's tokens and the components' styles,
   before `style.css`. Cascade layers: `p2-reset` (p2's element resets in `style.css`), then `elanor` (all of
   Elanor's styles), then p2's unlayered rules. The tokens follow `<html data-color-scheme>`, set with `data-theme`
   (`theme.ts`, and the page's inline script). Fonts are files of the base bundle's assets (`.woff2`, `font/woff2`).
@@ -1323,9 +1460,10 @@ call, hold, method, relay and activation; nothing is measured or walked for it. 
 - **References**: an awaited `ctx.get`/`host.get` is live with its state; UI runtimes hold synchronously
   (`host.hold` in `useObject` and `TuiScope.watch`) and read state through `useReadable` (undefined until hydrated).
   Chord rebinds a held reference by itself (a dropped link, a restarted worker, a reload); the UI never holds one
-  again. Multi-variant references narrow with `liveIn(ref, ...variants)` or `useObject(type, params, { variant })`;
-  a TUI `watch` binds once the reference is live, so its callback narrows on `ref.variant`. Tests use
-  `holdIn(host, type, params, variant)`.
+  again. Given members are narrowed with `liveWith(ref, ...members)`; a TUI `watch` binds once the reference is
+  live, so its callback narrows with `liveWith(ref, ...)`. A contract with ticks is served with
+  `admit: grantBy(principal => [...ticks])`; a factory branch returns `notGranted` (or `...ungranted(names)`) for the
+  given members its principal never gets. Tests use `holdWith(host, type, params, ...members)`.
 - **Optimistic UI** (`docs/optimistic-ui.md`): actions show their effect at once (`useOptimisticCall` on the web,
   `scope.optimistic(read, reduce?)` in the terminal, Chord's `TuiScope.optimistic`), long work shows a pending state,
   refusals roll back with the error.
@@ -1551,12 +1689,18 @@ call, hold, method, relay and activation; nothing is measured or walked for it. 
   build exists (`npm run build:daemon` in `packages/env` builds a debug one).
 - **Search** (`plugins/search`): `SearchIndex` (server local, `search.sqlite`: root/subagent user/assistant text in FTS5 and
   one cursor per conversation; derived, dropped on a schema change; version 2 adds `mentions`, each session's latest
-  message matching a query since a time, for rollups made from code). Each worker's `Indexer` (lifetime "host") runs a task that reads
+  message matching a query since a time, for rollups made from code; 3 `cursors`, a session's in one query). Each worker's `Indexer` (lifetime "host") runs a task that reads
   the server's cursor (`SearchFeed`, worker principals only, session from the principal), scans each root/subagent
   conversation's immutable history after it in pages of 200, and sends them; each call returns once the server
   committed it, and the cursor sent stays put until the last page of a range, so an interrupted scan repeats the
-  range (idempotent by entry ID). It runs at start and after every commit adding entries (Durable
-  `observeCommits`), and retries after an error (server unreachable, reload) from a fresh cursor. The speaker and
+  range (idempotent by entry ID). At start it reads every cursor in one call (`SearchFeed.cursors`, version 3; the
+  provider still serves 2) and each conversation's newest entry ID in one commit of local reads, and catches up only the
+  conversations past their cursors (a session of a thousand archived subagents asked for a thousand cursors and read a
+  thousand entries at every worker start before); then it keeps the cursors itself and, after each commit adding entries (Durable `observeCommits`), catches up only the
+  conversations the commit wrote to (`plugins/search/feeder.ts`; a session with a thousand subagents made every entry cost
+  a server round trip and a read per conversation before). A change of the subagent registry or the main document (a new
+  subagent, a `/tree` branch) reads the conversations again, a new one from the server's cursor; an error (server
+  unreachable, reload) or a lost connection makes the next pass a full one, every cursor read again (`search-feeder.test.ts`). The speaker and
   peer-sender blocks are not indexed. Owner-only `Search.rebuildIndex({ session })` (Pi Mobile's) starts a persisted job on `SearchIndex` (stop the worker, reset its entries, scan from a fresh worker; an archived session's starts without resuming its work and stops again) and answers once it started; `Search.rebuilds` shows it running and why it failed (`rebuild-index.test.ts`). Owner-only `Search.search({ query, archived, sessions })`: sessions whose title or
   cwd contains the query (sidebar order) and up to 41 message hits (literal terms, all required) in the archive scope,
   within `sessions` when given (3; a sidebar list's own sessions, applied before ranking and the limit).
@@ -1657,14 +1801,14 @@ call, hold, method, relay and activation; nothing is measured or walked for it. 
   laid out per device (tabs, splits, drag and drop; one pane at a time on phones), with an annotation layer (comments,
   removals, drawings on any pane, the transcript included). Selections and annotations go with the person's next
   message (send router `views`, entry kind `p2.view-input`; other plugins add blocks through `MessageContexts`); the
-  agent's code-mode tools `view_list`, `view_open`, `view_close`, `view_arrange`, `view_resolve` (namespace `view`)
+  agent's code-mode tools `view__list`, `view__open`, `view__close`, `view__arrange`, `view__resolve` (namespace `view`)
   open and arrange them. Core: `AppLayout` wraps `main` in the `workbench` slot, the chat's top bar has
   `view-actions`; `ViewKinds` (`{ Pane }`) and `ArtifactKinds` are the web registries. Custom views, view state, the
   library, rooms and view principals were removed on 2026-11-12 (docs/glyph-editor-port.md).
 - **Artifacts** (`plugins/artifacts`, `docs/artifacts.md`): html pages and Markdown documents the agent writes with
   code-mode tools (namespace `artifact`), kept on the server per session (documents and a version table keyed by the
   session's host address, so export, import and delete carry them; clone and fork copy them through `SessionCopied`).
-  `artifact_show` renders the artifact's pane in place in the transcript (mounted only while on screen); views of kind
+  `artifact__show` renders the artifact's pane in place in the transcript (mounted only while on screen); views of kind
   `html` and `md` show one beside the chat; the top bar's counter toggles the side panel listing every `ArtifactKinds`
   item (`SidePanel`, `Route.panel` "artifacts": docked on the right from 700px like a run's activity, which it replaces
   and which replaces it; a sheet on phones), where a row opens the item as a view, or for a read-only guest shows it in
@@ -2019,7 +2163,7 @@ call, hold, method, relay and activation; nothing is measured or walked for it. 
   icon, tool and argument, state), opening its detail alone; no wheels (a waiting wheel still stands for a run before
   its first call). `chatItems`' `detail` merges what goes on the wheels into the runs of calls (`wheels` in `model.ts`,
   `WheelEntry`); the summary of a wheel with thinking leads with "Thought". A result its tool shows in place (an
-  artifact `artifact_show` showed, `hasResult` "inline") stays in place at 2, 3 and 4 (between wheels, or after its call's row at 4;
+  artifact `artifact__show` showed, `hasResult` "inline") stays in place at 2, 3 and 4 (between wheels, or after its call's row at 4;
   the wheel after it is the row that waited there); at 1 it joins the results after the answer, drawn in full, so the
   turn keeps its one wheel. `activity-model.test.ts` covers the levels, `ui-detail.test.ts` the transcript and the
   sheet as the setting changes live, and the answer arriving once.
@@ -2031,7 +2175,7 @@ call, hold, method, relay and activation; nothing is measured or walked for it. 
   summary as a function of the count (tools sharing the function count together: write and edit), its `Detail`, the
   calls it made (`nestedCalls`) and how it words repeats of them (`repeated`), a nested call's `CallInput` and
   `CallDetail`, and a `Result` with `hasResult` saying where: after the answer, or inline, right after its call (an
-  artifact `artifact_show` showed; the run of calls splits around it; at detail 1 after the answer). A script's
+  artifact `artifact__show` showed; the run of calls splits around it; at detail 1 after the answer). A script's
   nested calls place their results as top-level calls do (`withResults` in `model.ts`, from the nested call's name,
   arguments and status: it has no result of its own). Writing one:
   `docs/tool-ui.md`. A detail shows everything at once (no

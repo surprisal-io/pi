@@ -3,7 +3,8 @@
 // event) or denied (an admission refused the caller: woken by the decision). The failing stage decides, never the
 // error code.
 
-import { asChordError, ChordError } from "./errors.ts";
+import { asChordError, type ChordError, stackless } from "./errors.ts";
+import { keptError } from "./kept.ts";
 
 /** Why an object, or a request, is failed; the kind comes from the failing stage, never from the error code. */
 export type FailureCause =
@@ -12,6 +13,12 @@ export type FailureCause =
 	| { readonly kind: "waiting"; readonly error: ChordError }
 	/** Its admission, a dependency's or a route's refused the caller (slice 14): no backoff, woken by the decision. */
 	| { readonly kind: "denied"; readonly error: ChordError };
+
+/** `cause` as a store keeps it: its error an inert copy (`keptError`); `cause` itself when it is one already. */
+export function keptCause(cause: FailureCause): FailureCause {
+	const error = keptError(cause.error);
+	return error === cause.error ? cause : { kind: cause.kind, error };
+}
 
 /** Marks an open's failure as broken (bad configuration): `throw broken(error)`. */
 export function broken(cause: unknown): Error {
@@ -60,7 +67,8 @@ export function waitingFor(blocker: string, error: ChordError): FailureCause {
 	const init = version
 		? ({ code: "unavailable", reason: "version", message } as const)
 		: ({ code: "unavailable", message } as const);
-	return { kind: "waiting", error: new ChordError(init, { cause: error }) };
+	// A state, not a throw: no stack (its frames would name the check that found it and keep what ran then).
+	return { kind: "waiting", error: stackless(init, { cause: error }) };
 }
 
 /** `text` within `length` characters, clipped with "…" when longer. */
@@ -79,12 +87,20 @@ function rootMessage(message: string): string {
 	return rest;
 }
 
-/** Whether two failure causes say the same (a wake compares causes by value): kind, code, reason and message. */
+/**
+ * Whether two failure causes say the same (a wake compares causes by value): kind, code, reason, message and details (a
+ * denial's message for the person, slice 15 §2, is one).
+ */
 export function sameCause(a: FailureCause, b: FailureCause): boolean {
 	const { error: left } = a;
 	const { error: right } = b;
 	return (
-		a.kind === b.kind && left.code === right.code && left.reason === right.reason && left.message === right.message
+		a.kind === b.kind &&
+		left.code === right.code &&
+		left.reason === right.reason &&
+		left.message === right.message &&
+		// Details are rare and small (JSON): compared only when there are some.
+		(left.details === right.details || JSON.stringify(left.details) === JSON.stringify(right.details))
 	);
 }
 

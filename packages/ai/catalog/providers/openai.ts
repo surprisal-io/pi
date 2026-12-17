@@ -38,6 +38,7 @@ const SHORT_CONTEXT_CAPPED_MODEL_IDS = new Set([
 	"gpt-6.1-terra",
 	"gpt-6.2-astra",
 	"gpt-6.2-sol",
+	"gpt-6.3-astra",
 ]);
 const LONG_CONTEXT_PRICING_MODEL_IDS = new Set([...SHORT_CONTEXT_CAPPED_MODEL_IDS, "gpt-5.4-pro", "gpt-5.5-pro"]);
 
@@ -84,9 +85,6 @@ function correctUpstream(model: ChatModel): ChatModel {
 	if (LONG_CONTEXT_PRICING_MODEL_IDS.has(model.id)) {
 		model.cost = withOpenAiLongContextPricing(OPENAI_STANDARD_COSTS[model.id] ?? model.cost);
 	}
-	// models.dev reports gpt-5-pro output as 272000 (a duplicate of the input sub-limit);
-	// the actual max output is 128000. Also propagates to the derived Azure clone.
-	if (model.id === "gpt-5-pro") model.maxTokens = 128000;
 	return model;
 }
 
@@ -119,6 +117,11 @@ export default defineProvider({
 		// those models accept `prompt_cache_options`; older models reject the parameter.
 		// https://developers.openai.com/api/docs/guides/prompt-caching
 		if (model.cost.cacheWrite > 0) mergeCompat(responsesModel, { supportsExplicitPromptCacheMode: true });
+		// No `promptCache`, so pi does not warm OpenAI prompt caches. Before GPT-5.6, caching is best
+		// effort with no fixed lifetime and no write charge: a refresh has no expiry to time and little
+		// to save. From GPT-5.6, entries live 30 minutes (12 hours with `ttl: "12h"`, at twice the write
+		// price). That outlasts pi's 30-minute idle warming window, and every real request renews the
+		// entry, so warming does not look worth it. Decided from the documented lifetimes, not measured.
 		if (OPENAI_MID_CONVO_EFFORT_MODEL_IDS.has(model.id)) {
 			mergeCompat(responsesModel, { supportsMidConvoEffort: true });
 		}

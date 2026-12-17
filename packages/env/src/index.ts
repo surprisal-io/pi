@@ -7,8 +7,12 @@ export {
 	type RemoteInfo,
 	type Reply,
 	type RequestOptions,
+	type Transport,
+	type TransportEvents,
 } from "./connection.ts";
+export { type ConnectionFetch, connectionFetch, type MachineHttp, type OpenHttpOptions, openHttp } from "./http.ts";
 export { LocalExecutionEnv, type LocalExecutionEnvOptions } from "./list-files.ts";
+export { type EnvPaths, envPathsOn, type PiFolders, piFoldersOn, remoteToolsDir, remoteUploadsDir } from "./paths.ts";
 export { openProcess, type ProcessOptions, RemoteProcess } from "./process.ts";
 export { RemoteExecutionEnv, type RemoteExecutionEnvOptions } from "./remote-env.ts";
 export {
@@ -22,6 +26,7 @@ export {
 	localDaemon,
 	packagedDaemon,
 	type RemotePlatform,
+	runDaemon,
 	type SshConnectOptions,
 	SshError,
 	type SshTarget,
@@ -29,5 +34,17 @@ export {
 	sshArguments,
 	sshConnection,
 } from "./ssh.ts";
-export { openTerminal, RemoteTerminal, type TerminalForeground, type TerminalOptions } from "./terminal.ts";
+export {
+	type AttachTerminalOptions,
+	attachTerminal,
+	closeTerminal,
+	type KeptTerminal,
+	listTerminals,
+	openTerminal,
+	RemoteTerminal,
+	type TerminalAttached,
+	type TerminalForeground,
+	type TerminalKeep,
+	type TerminalOptions,
+} from "./terminal.ts";
 export { RemoteWatcher, type RemoteWatchOptions } from "./watch.ts";

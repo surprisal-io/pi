@@ -1,52 +1,25 @@
-// Tests of the workers component (slice 10 §3, §4): starts on demand (the link made at the fork, `started` on
-// `connect`, the start timer covering only the start), failures that stay (a crash, a `fatal`, a failed start: no fork
-// for a new hold, holders `failed { waiting }`) until `retry` or a rollout, a running worker's lost link recovered from
-// once a minute, idle stops and `busy`, `stop` and its suspension, the per-address queue, `close`, the rollout step,
-// stale lock files cleared, nothing kept of 1,000 addresses, and the worker base (an edit after its build runs in no
-// worker; forks without source maps; a start waits for the build; a broken entry fails every start; close keeps the
-// files until its workers exited), a worker's exit published only after its link's work ended, and its incarnation in
-// the state before its first call is handled.
+// Tests of the workers component (slice 10 §3, §4), its life cycle: starts on demand (the link made at the fork,
+// `started` on `connect`), the worker base (an edit after its build runs in no worker; forks without source maps; a
+// start waits for the build; a broken entry fails every start; close keeps the files until its workers exited),
+// `close`, idle stops and `busy`, a worker's exit published only after its link's work ended, its incarnation in the
+// state before its first call is handled, and nothing kept of 1,000 addresses. Failures, `stop` and the rollout step
+// are in workers-failures, workers-stop and workers-rollout.test.ts (split so that no one file is the suite's slowest).
 
-import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { withAbortSignal } from "../../../src/context/index.ts";
 import { arr, local, method, obj, str } from "../../../src/contracts/index.ts";
 import { isChordError } from "../../../src/data/index.ts";
-import { defineState } from "../../../src/documents/index.ts";
-import { allow, createHost, defineFacet, deny } from "../../../src/host/index.ts";
-import { memoryLinkPair } from "../../../src/link/index.ts";
-import type { RolloutHost } from "../../../src/node/plugins/index.ts";
+import { defineDocument } from "../../../src/documents/index.ts";
+import { allow, defineFacet, deny } from "../../../src/host/index.ts";
 import type { Workers } from "../../../src/node/workers/index.ts";
 import { constant } from "../../../src/state/index.ts";
 import { expectCollected, holdNextCommit, memoryStore } from "../../support.ts";
 import { Control, Reports } from "../fixtures/workers/control.ts";
-import { context, ENTRY, fleet, Notes, Session, type TestPrincipal, until } from "./support.ts";
-
-/** A step's hosts as `[host, what]`. */
-function listed(hosts: readonly RolloutHost[]) {
-	return hosts.map((entry) => [
-		entry.host,
-		entry.kind === "reloaded"
-			? entry.report.plugins
-			: entry.kind === "stopped"
-				? "stopped"
-				: (entry.error as Error).message,
-	]);
-}
-
-/** The process lock module, for a process that takes a lock and is killed holding it. */
-const LOCK_MODULE = fileURLToPath(new URL("../../../src/node/workers/lock.ts", import.meta.url));
-
-/** The state entry of `id`. */
-const stateOf = (state: unknown, id: string) =>
-	(state as Record<string, { status: string; pid?: number; incarnation?: string; error?: { message: string } }>)[
-		`session|${id}`
-	];
+import { alive, context, ENTRY, fleet, Notes, Session, stateOf, type TestPrincipal, until } from "./support.ts";
 
 /** The server's journal of its workers' reports. */
 const Journal = local("test.journal", {
@@ -57,9 +30,9 @@ const Journal = local("test.journal", {
 
 const LINES = { schema: obj({ lines: arr(str()) }), version: 1, initial: () => ({ lines: [] }) } as const;
 
-const Lines = defineState("lines", LINES);
+const Lines = defineDocument("lines", LINES);
 
-const StoredLines = defineState("lines", { ...LINES, persist: true, checkpointWhen: () => false });
+const StoredLines = defineDocument("lines", { ...LINES, persist: true, checkpointWhen: () => false });
 
 /**
  * A server facet serving `Reports` into `Journal` (persisted when `persist`): a report is `received` (with what
@@ -76,7 +49,7 @@ function reporting(
 ) {
 	return defineFacet<TestPrincipal>((facet) => {
 		facet.serve(Journal, (_, self) => {
-			const lines = self.state(options.persist === true ? StoredLines : Lines);
+			const lines = self.document(options.persist === true ? StoredLines : Lines);
 			return {
 				lines: self.derive([lines], ([value]) => value.lines),
 				append: async (text, ctx) => {
@@ -88,31 +61,18 @@ function reporting(
 		facet.serve(Reports, (_params, _principal, self) => {
 			const journal = self.get(Journal, {});
 			return {
-				variant: "main",
-				members: {
-					report: async (text, ctx) => {
-						log.received.push(options.seen === undefined ? text : `${text} ${options.seen(ctx.incarnation)}`);
-						await options.before;
-						await journal.append(text, ctx).then(
-							() => log.outcomes.push(`${text} committed`),
-							(error: unknown) => log.outcomes.push(`${text} ${isChordError(error) ? error.code : "threw"}`),
-						);
-						return null;
-					},
+				report: async (text, ctx) => {
+					log.received.push(options.seen === undefined ? text : `${text} ${options.seen(ctx.incarnation)}`);
+					await options.before;
+					await journal.append(text, ctx).then(
+						() => log.outcomes.push(`${text} committed`),
+						(error: unknown) => log.outcomes.push(`${text} ${isChordError(error) ? error.code : "threw"}`),
+					);
+					return null;
 				},
 			};
 		});
 	});
-}
-
-/** Whether process `pid` lives. */
-function alive(pid: number): boolean {
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch {
-		return false;
-	}
 }
 
 describe("starts on demand", () => {
@@ -251,165 +211,22 @@ describe('the worker base (decision "Workers start from the base code the server
 	});
 });
 
-describe("failures stay until retry or a rollout (R2)", () => {
-	it("a start that throws fails the address: holders fail waiting with it, a new hold forks nothing; retry starts it", async () => {
-		let fail = true;
-		const { server, workers, errors, starts } = await fleet({
-			start: async () => {
-				if (fail) throw new Error("no data dir");
-				return {};
-			},
-		});
-		const notes = server.hold(Notes, { id: "S1" }, context);
-		await until(() => notes.state.value.kind === "failed");
-		expect(notes.state.value).toMatchObject({
-			kind: "failed",
-			cause: { kind: "waiting", error: { code: "unavailable", message: "worker failed to start" } },
-		});
-		expect(stateOf(workers.state.value, "S1")).toMatchObject({
-			status: "failed",
-			error: { message: "worker failed to start" },
-		});
-		const again = server.hold(Notes, { id: "S1" }, context);
-		await until(() => again.state.value.kind === "failed");
-		expect(starts).toEqual(["session|S1"]);
-		// The full error only for the app's logs (decision "Slice 10 fix round, worker errors in public").
-		expect(errors).toMatchObject([
-			{ kind: "worker_failed", address: "session|S1", error: { message: "no data dir" } },
-		]);
-		fail = false;
-		await workers.retry(Session({ id: "S1" }), context);
-		await until(() => notes.state.value.kind === "live" && again.state.value.kind === "live");
-		expect(stateOf(workers.state.value, "S1")?.status).not.toBe("failed");
-		notes.release();
-		again.release();
-	});
-
-	it("a crash after ready stays failed (worker_exited, worker_failed), nothing restarts", async () => {
-		const { server, workers, errors, starts } = await fleet();
-		const notes = await server.get(Notes, { id: "S1" }, context);
-		const control = await server.get(Control, { id: "S1" }, context);
-		await control.crash(7, context);
-		await until(() => stateOf(workers.state.value, "S1")?.status === "failed");
-		expect(stateOf(workers.state.value, "S1")?.error?.message).toBe("worker exited (code 7)");
-		expect(errors.map(({ kind }) => kind)).toEqual(["worker_exited", "worker_failed"]);
-		await until(() => notes.state.value.kind === "failed");
-		await new Promise((resolve) => setTimeout(resolve, 200));
-		expect(starts).toEqual(["session|S1"]);
-		notes.release();
-		control.release();
-	});
-
-	it("a fatal crosses redacted: the secret never reaches the public state", async () => {
-		const { server, workers, errors, behaviours } = await fleet();
-		behaviours.set("S1", { fatal: "boom secret-token-123" });
-		const notes = server.hold(Notes, { id: "S1" }, context);
-		await until(() => stateOf(workers.state.value, "S1")?.status === "failed");
-		expect(stateOf(workers.state.value, "S1")?.error?.message).toBe("boom [redacted]");
-		// Public: the state; the report's stderr tail is the app's to redact (a later test).
-		expect(JSON.stringify(workers.state.value)).not.toContain("secret");
-		expect(errors.find(({ kind }) => kind === "worker_failed")).toMatchObject({
-			error: { message: "boom [redacted]" },
-		});
-		notes.release();
-	});
-
-	it("a running worker's lost link (a blocked event loop past the heartbeat): killed after the grace, its holders get a new worker past the lock file the kill left; a second within a minute fails the address", async () => {
-		const { server, workers, starts, errors } = await fleet({ heartbeat: { ping: 100, close: 300 } });
-		const notes = await server.get(Notes, { id: "S1" }, context);
-		const control = await server.get(Control, { id: "S1" }, context);
-		await control.block(20_000, context);
-		await until(() => stateOf(workers.state.value, "S1")?.status === "stopping", 5_000);
-		// SIGKILL skipped the child's exit hooks: on macOS and the BSDs its lock's socket file was left, and the next start
-		// cleared it (else the new child would fail closed on it).
-		await until(() => starts.length === 2 && notes.state.value.kind === "live", 15_000);
-		await until(() => stateOf(workers.state.value, "S1")?.status === "running");
-		expect(errors).toMatchObject([
-			{ kind: "worker_link_lost", address: "session|S1", error: { message: "worker: link lost" } },
-		]);
-		// The new worker loses its link too: no restart loop, the address fails until `retry`.
-		await until(() => control.state.value.kind === "live");
-		await control.block(20_000, context);
-		await until(() => stateOf(workers.state.value, "S1")?.status === "failed", 15_000);
-		expect(stateOf(workers.state.value, "S1")?.error?.message).toBe("worker lost its link");
-		expect(errors.find(({ kind }) => kind === "worker_failed")).toMatchObject({
-			error: { message: "worker: link lost" },
-		});
-		await until(() => notes.state.value.kind === "failed");
-		expect(starts).toEqual(["session|S1", "session|S1"]);
-		notes.release();
-		control.release();
-	}, 45_000);
-
-	it("an exit before started fails the start; a worker that never connects is killed at the start timer", async () => {
-		const { server, workers, behaviours, errors } = await fleet();
-		behaviours.set("S1", { exit: 3 });
-		const exited = server.hold(Notes, { id: "S1" }, context);
-		await until(() => stateOf(workers.state.value, "S1")?.status === "failed");
-		expect(stateOf(workers.state.value, "S1")?.error?.message).toBe("worker failed to start");
-		expect(errors.find(({ kind }) => kind === "worker_failed")).toMatchObject({
-			error: { message: expect.stringContaining("exited before it was ready (code 3)") },
-		});
-		exited.release();
-		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-		try {
-			behaviours.set("S2", { connect: false });
-			const silent = server.hold(Notes, { id: "S2" }, context);
-			await vi.waitFor(() => expect(stateOf(workers.state.value, "S2")?.status).toBe("starting"), {
-				timeout: 5_000,
-			});
-			await vi.advanceTimersByTimeAsync(60_000);
-			await vi.waitFor(() => expect(stateOf(workers.state.value, "S2")?.status).toBe("failed"), { timeout: 5_000 });
-			expect(stateOf(workers.state.value, "S2")?.error?.message).toBe("worker failed to start");
-			expect(errors.findLast(({ kind }) => kind === "worker_failed")).toMatchObject({
-				error: { message: expect.stringContaining("did not start within 60 s") },
-			});
-			silent.release();
-		} finally {
-			vi.useRealTimers();
-		}
-	});
-
-	it("the start timer covers only the start: a slow load after connecting is not killed (Q4)", async () => {
-		const { server, workers, behaviours } = await fleet();
-		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-		try {
-			behaviours.set("S1", { hang: true });
-			const notes = server.hold(Notes, { id: "S1" }, context);
-			// The incarnation comes with the link's handshake, after `started` cleared the start timer: a forked worker
-			// connects in its own time, so advancing the clock before it would fire the timer (CI flake).
-			await vi.waitFor(() => expect(stateOf(workers.state.value, "S1")?.incarnation).toBeDefined(), {
-				timeout: 5_000,
-			});
-			expect(stateOf(workers.state.value, "S1")?.status).toBe("starting");
-			await vi.advanceTimersByTimeAsync(120_000);
-			expect(stateOf(workers.state.value, "S1")?.status).toBe("starting");
-			expect(notes.state.value.kind).toBe("loading");
-			notes.release();
-		} finally {
-			vi.useRealTimers();
-		}
-	});
-});
-
-describe('stale lock files (macOS, the BSDs; decision "Stale lock files are cleared by the starter")', () => {
-	it("a start clears the lock file a killed worker of an earlier server left: the worker runs", async () => {
-		const { server, workers, root } = await fleet();
-		// What an earlier server's worker SIGKILLed while holding the lock leaves (nothing on Linux: an abstract socket).
-		const name = `chord-test:${root}:${Session({ id: "S1" }).key}`;
-		const script = `const { processLock } = await import(${JSON.stringify(LOCK_MODULE)}); await processLock(${JSON.stringify(name)}, {}); process.kill(process.pid, "SIGKILL");`;
-		const killed = spawnSync(process.execPath, [
-			"--experimental-strip-types",
-			"--no-warnings",
-			"--input-type=module",
-			"-e",
-			script,
-		]);
-		expect(killed.signal).toBe("SIGKILL");
-		const notes = server.hold(Notes, { id: "S1" }, context);
-		await until(() => notes.state.value.kind === "live");
-		expect(stateOf(workers.state.value, "S1")?.status).not.toBe("failed");
-		notes.release();
+describe("the close and baseDir (ERNDL-1294 round 1, must 7: a guard)", () => {
+	it("a route closing after its workers closed never touches a later fleet's baseDir (Astra 2)", async () => {
+		const dir = await mkdtemp(join(tmpdir(), "chord-workers-fleets-"));
+		const baseDir = join(dir, "bases");
+		const a = await fleet({ baseDir });
+		(await a.server.get(Notes, { id: "S1" }, context)).release();
+		await a.workers.close(context);
+		const b = await fleet({ baseDir });
+		const held = await b.server.get(Notes, { id: "S1" }, context);
+		const file = join(baseDir, "worker.mjs");
+		expect(existsSync(file)).toBe(true);
+		await a.server.close(context);
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		expect(existsSync(file)).toBe(true);
+		held.release();
+		await rm(dir, { recursive: true, force: true });
 	});
 });
 
@@ -422,13 +239,13 @@ describe("keep-alive (D9, R3, Q5)", () => {
 		await control.busy(1_500, context);
 		control.release();
 		released.release();
-		await until(() => stateOf(workers.state.value, "free") === undefined, 5_000);
+		await until(() => stateOf(workers.state.value, "free") === undefined);
 		await new Promise((resolve) => setTimeout(resolve, 600));
 		expect(stateOf(workers.state.value, "held")?.status).toBe("running");
 		expect(stateOf(workers.state.value, "busy")?.status).toBe("running");
-		await until(() => stateOf(workers.state.value, "busy") === undefined, 5_000);
+		await until(() => stateOf(workers.state.value, "busy") === undefined);
 		held.release();
-	}, 20_000);
+	});
 
 	it("1,000 sequential local calls in a worker nobody holds send no message (Sol)", async () => {
 		const { server, behaviours, output } = await fleet();
@@ -437,55 +254,6 @@ describe("keep-alive (D9, R3, Q5)", () => {
 		(await server.get(Notes, { id: "S1" }, context)).release();
 		await until(() => output.some((line) => line.startsWith("session|S1 local calls sent")));
 		expect(output).toContain("session|S1 local calls sent 0");
-	});
-});
-
-describe("stop", () => {
-	it("suspends while held: holders fail waiting suspended, nothing starts; forgotten with the last holder (Q3)", async () => {
-		const { server, workers, starts } = await fleet();
-		const notes = await server.get(Notes, { id: "S1" }, context);
-		await workers.stop(Session({ id: "S1" }), context);
-		expect(stateOf(workers.state.value, "S1")).toBeUndefined();
-		await until(() => notes.state.value.kind === "failed");
-		expect(notes.state.value).toMatchObject({
-			cause: { kind: "waiting", error: { message: "session|S1: suspended" } },
-		});
-		expect(starts).toEqual(["session|S1"]);
-		notes.release();
-		await new Promise((resolve) => setTimeout(resolve, 20));
-		const again = await server.get(Notes, { id: "S1" }, context);
-		expect(starts).toEqual(["session|S1", "session|S1"]);
-		again.release();
-	});
-
-	it("a stop during a start waits for it, then stops; a start during a stop waits for its exit", async () => {
-		const { server, workers, behaviours, starts } = await fleet();
-		behaviours.set("S1", { loadMs: 300 });
-		const notes = server.hold(Notes, { id: "S1" }, context);
-		await until(() => stateOf(workers.state.value, "S1") !== undefined);
-		await workers.stop(Session({ id: "S1" }), context);
-		expect(stateOf(workers.state.value, "S1")).toBeUndefined();
-		notes.release();
-		await new Promise((resolve) => setTimeout(resolve, 20));
-		behaviours.set("S1", { log: undefined });
-		const again = await server.get(Notes, { id: "S1" }, context);
-		const stopping = workers.stop(Session({ id: "S1" }), context);
-		again.release();
-		await stopping;
-		const third = await server.get(Notes, { id: "S1" }, context);
-		expect(starts).toHaveLength(3);
-		third.release();
-	});
-
-	it("runs the worker's closers in reverse order at its stop", async () => {
-		const dir = await mkdtemp(join(tmpdir(), "chord-workers-log-"));
-		const { server, workers, behaviours } = await fleet();
-		behaviours.set("S1", { log: join(dir, "log"), closeMs: 50 });
-		const notes = await server.get(Notes, { id: "S1" }, context);
-		notes.release();
-		await workers.stop(Session({ id: "S1" }), context);
-		expect(await readFile(join(dir, "log"), "utf8")).toBe("store\nhost\n");
-		await rm(dir, { recursive: true, force: true });
 	});
 });
 
@@ -516,104 +284,26 @@ describe("close", () => {
 	});
 });
 
-describe("the rollout step (§4)", () => {
-	it("ships the current set to running workers, retries held failed ones, lists each", async () => {
-		const { server, workers, plugins, label } = await fleet();
-		const one = await server.get(Notes, { id: "S1" }, context);
-		const two = await server.get(Notes, { id: "S2" }, context);
-		const control = await server.get(Control, { id: "S3" }, context);
-		const failed = await server.get(Notes, { id: "S3" }, context);
-		await control.crash(1, context);
-		await until(() => stateOf(workers.state.value, "S3")?.status === "failed");
-		await label("v2");
-		await until(() => plugins.state.value.dirty.includes("@test/notes"));
-		const result = await plugins.rollout(
-			[workers.step("workers")],
-			await plugins.build(plugins.state.value.dirty, context),
-			context,
-		);
-		const hosts = result.steps[0]!.hosts;
-		expect(listed(hosts).sort()).toEqual([
-			["session|S1", { added: [], changed: ["@test/notes"], removed: [] }],
-			["session|S2", { added: [], changed: ["@test/notes"], removed: [] }],
-			["session|S3", { added: ["@test/notes"], changed: [], removed: [] }],
-		]);
-		await until(() => one.label.value === "S1 v2" && two.label.value === "S2 v2" && failed.label.value === "S3 v2");
-		expect(plugins.state.value.dirty).toEqual([]);
-		for (const ref of [one, two, failed, control]) ref.release();
-	});
-
-	it("lists a worker stopped cleanly during it as stopped and one that crashed with its error (it stays dirty)", async () => {
-		const { server, workers, plugins, label } = await fleet();
-		const one = await server.get(Notes, { id: "S1" }, context);
-		const control = await server.get(Control, { id: "S2" }, context);
-		await label("v2");
-		await until(() => plugins.state.value.dirty.includes("@test/notes"));
-		const built = await plugins.build(plugins.state.value.dirty, context);
-		// Both workers block their event loops: their reloads wait; S1 is stopped meanwhile, S2 crashes before reading it.
-		const first = await server.get(Control, { id: "S1" }, context);
-		await first.block(400, context);
-		await control.blockThenCrash(400, context);
-		// Their event loops are blocked once their timers ran.
-		await new Promise((resolve) => setTimeout(resolve, 50));
-		const rolling = plugins.rollout([workers.step("workers")], built, context);
-		await new Promise((resolve) => setTimeout(resolve, 50));
-		const stopped = workers.stop(Session({ id: "S1" }), context);
-		const result = await rolling;
-		await stopped;
-		expect(listed(result.steps[0]!.hosts).sort()).toEqual([
-			["session|S1", "stopped"],
-			["session|S2", "worker: its link is gone"],
-		]);
-		expect(plugins.state.value.dirty).toEqual(["@test/notes"]);
-		for (const ref of [one, first, control]) ref.release();
-	});
-
-	it("a worker starting during it gets the new set: a start after the rollout loads it", async () => {
-		const { server, workers, plugins, label } = await fleet();
-		await label("v2");
-		await until(() => plugins.state.value.dirty.includes("@test/notes"));
-		await plugins.rollout(
-			[workers.step("workers")],
-			await plugins.build(plugins.state.value.dirty, context),
-			context,
-		);
-		const notes = await server.get(Notes, { id: "S9" }, context);
-		expect(notes.label.value).toBe("S9 v2");
-		notes.release();
-	});
-
-	it("an aborted wait lists the worker aborted; its late reply keeps the child's slot until it arrives", async () => {
-		const { server, workers, plugins, label } = await fleet();
-		const control = await server.get(Control, { id: "S1" }, context);
-		const notes = await server.get(Notes, { id: "S1" }, context);
-		await label("v2");
-		await until(() => plugins.state.value.dirty.includes("@test/notes"));
-		const built = await plugins.build(plugins.state.value.dirty, context);
-		await control.block(300, context);
-		await new Promise((resolve) => setTimeout(resolve, 50));
-		const abort = new AbortController();
-		const step = workers.step("workers");
-		const waited = plugins.rollout([step], built, withAbortSignal(abort.signal, context));
-		setTimeout(() => abort.abort(new Error("stop waiting")), 50);
-		const first = await waited;
-		expect(listed(first.steps[0]!.hosts)).toEqual([["session|S1", "stop waiting"]]);
-		expect(plugins.state.value.dirty).toEqual(["@test/notes"]);
-		await label("v3");
-		await until(() => plugins.state.value.dirty.includes("@test/notes"));
-		const next = await plugins.rollout([step], await plugins.build(plugins.state.value.dirty, context), context);
-		expect(listed(next.steps[0]!.hosts)).toEqual([
-			["session|S1", { added: [], changed: ["@test/notes"], removed: [] }],
-		]);
-		await until(() => notes.label.value === "S1 v3");
-		control.release();
-		notes.release();
-	});
-});
-
 describe("GC", () => {
 	// Real forks are costly (100 took the suite from 103 s to 700 s on one CPU at 1,000): 100 here; the 1,000 failed and
 	// retried addresses below cover the per-address records and suspensions at scale.
+	// ERNDL-1296 round 3 (Fable, Astra): a starting worker kept its start message's whole builds (sources included)
+	// until `ready`; it keeps only their digests and failed builds.
+	it("a build a rollout replaced is collectable while a worker that started with it is still starting", async () => {
+		const { server, workers, plugins, behaviours, label } = await fleet();
+		const replaced = new WeakRef(plugins.current("worker")![0]!.built);
+		behaviours.set("S1", { hang: true });
+		const notes = server.hold(Notes, { id: "S1" }, context);
+		await until(() => stateOf(workers.state.value, "S1")?.incarnation !== undefined);
+		await label("v2");
+		const built = await plugins.build(["notes"], context);
+		// The reload waits for a `ready` that never comes: the deadline ends the wait.
+		await plugins.rollout([workers.step("v2")], built, withAbortSignal(AbortSignal.timeout(100), context));
+		expect(plugins.current("worker")![0]!.built).toBe(built.facets[0]);
+		await expectCollected(replaced);
+		notes.release();
+	});
+
 	it("100 addresses started and stopped leave no state, no record, no suspension (Astra, Sol)", async () => {
 		const refs: WeakRef<object>[] = [];
 		const { server, workers } = await fleet({
@@ -635,7 +325,7 @@ describe("GC", () => {
 		}
 		expect(workers.state.value).toEqual({});
 		await expectCollected(...refs);
-	}, 120_000);
+	});
 
 	it("1,000 failed and retried addresses leave no state, no record and no suspension", async () => {
 		const refs: WeakRef<object>[] = [];
@@ -655,191 +345,6 @@ describe("GC", () => {
 		}
 		expect(workers.state.value).toEqual({});
 		await expectCollected(...refs.slice(0, 50));
-	}, 120_000);
-});
-
-describe("fix round 2", () => {
-	// Astra's recheck R3: a throwing `principal(address)` reached the guest with its message, the child left starting.
-	it("a throwing principal hook fails the start with the public message; the error stays private", async () => {
-		const { server, workers, errors } = await fleet({
-			principal: () => {
-				throw new Error("secret token=sk-1 at /home/owner/private");
-			},
-		});
-		const notes = server.hold(Notes, { id: "S1" }, context);
-		await until(() => notes.state.value.kind === "failed");
-		expect(JSON.stringify(notes.state.value)).not.toContain("secret");
-		expect(notes.state.value).toMatchObject({
-			kind: "failed",
-			cause: { error: { message: "worker failed to start" } },
-		});
-		await until(() => stateOf(workers.state.value, "S1")?.status === "failed");
-		expect(stateOf(workers.state.value, "S1")).toMatchObject({ error: { message: "worker failed to start" } });
-		// Opus's second recheck: the component's own kill of a failed start is no `worker_exited`.
-		await until(() => errors.length > 0);
-		await new Promise((resolve) => setTimeout(resolve, 50));
-		expect(errors).toMatchObject([
-			{ kind: "worker_failed", address: "session|S1", error: { message: expect.stringContaining("secret") } },
-		]);
-		notes.release();
-	});
-
-	it("a throwing authorize refuses the hold (forbidden); the error stays private, reported authorize_failed", async () => {
-		const { server, errors, starts } = await fleet({
-			authorize: () => {
-				throw new Error("secret lookup");
-			},
-		});
-		const remote = createHost<TestPrincipal>({ onError: () => {} });
-		const [up, down] = memoryLinkPair();
-		server.accept(up, { principal: { kind: "guest", id: "g" } }, context);
-		remote.connect(down, { principal: { kind: "server" } }, context);
-		await remote.load([], context);
-		const notes = remote.hold(Notes, { id: "S1" }, context);
-		await until(() => notes.state.value.kind !== "loading");
-		expect(JSON.stringify(notes.state.value)).not.toContain("secret");
-		expect(notes.state.value).toMatchObject({ kind: "failed", cause: { error: { code: "forbidden" } } });
-		expect([errors, starts]).toMatchObject([[{ kind: "authorize_failed", address: "session|S1" }], []]);
-		notes.release();
-		await remote.close(context);
-	});
-});
-
-describe("fix round 1", () => {
-	it("close during a forked start that never connects returns at once, no failure (Opus F1)", async () => {
-		const { server, workers, behaviours, errors } = await fleet();
-		behaviours.set("S1", { connect: false });
-		const notes = server.hold(Notes, { id: "S1" }, context);
-		await until(() => stateOf(workers.state.value, "S1")?.status === "starting");
-		const started = Date.now();
-		await workers.close(context);
-		expect(Date.now() - started).toBeLessThan(5_000);
-		expect(errors).toEqual([]);
-		notes.release();
-	});
-
-	it("close during an app's start that ignores its signal returns at once; nothing forks after it (Sol)", async () => {
-		let forked = false;
-		const { server, workers, errors } = await fleet({ start: () => new Promise<never>(() => {}) });
-		const notes = server.hold(Notes, { id: "S1" }, context);
-		await new Promise((resolve) => setTimeout(resolve, 50));
-		await workers.close(context);
-		forked = stateOf(workers.state.value, "S1") !== undefined;
-		expect([forked, errors]).toEqual([false, []]);
-		notes.release();
-	});
-
-	it("a stop during the worker's startup is a stop: its closers run, nothing fails (Astra)", async () => {
-		const dir = await mkdtemp(join(tmpdir(), "chord-workers-log-"));
-		const { server, workers, behaviours, errors } = await fleet();
-		behaviours.set("S1", { loadMs: 5_000, closeMs: 200, log: join(dir, "log") });
-		const notes = server.hold(Notes, { id: "S1" }, context);
-		await until(() => stateOf(workers.state.value, "S1") !== undefined);
-		await new Promise((resolve) => setTimeout(resolve, 300));
-		await workers.stop(Session({ id: "S1" }), context);
-		expect(errors).toEqual([]);
-		expect(await readFile(join(dir, "log"), "utf8")).toBe("store\nhost\n");
-		notes.release();
-		await rm(dir, { recursive: true, force: true });
-	});
-
-	it("a reload queued behind one the child never answers settles when the child exits (Astra)", async () => {
-		const { server, workers, plugins, label } = await fleet();
-		const control = await server.get(Control, { id: "S1" }, context);
-		await label("v2");
-		await until(() => plugins.state.value.dirty.length > 0);
-		const built = await plugins.build(plugins.state.value.dirty, context);
-		await control.blockThenCrash(600, context);
-		await new Promise((resolve) => setTimeout(resolve, 50));
-		const first = plugins.rollout([workers.step("one")], built, context);
-		await new Promise((resolve) => setTimeout(resolve, 50));
-		const second = plugins.rollout([workers.step("two")], built, context);
-		const outcomes = await Promise.all([first, second]);
-		expect(outcomes.map((result) => listed(result.steps[0]!.hosts))).toEqual([
-			[["session|S1", "worker: its link is gone"]],
-			[["session|S1", "worker: its link is gone"]],
-		]);
-		control.release();
-	});
-
-	it("a plugin whose evaluation failed is shipped again by the next rollout and stays dirty (Astra)", async () => {
-		const { server, workers, plugins, root } = await fleet();
-		const notes = await server.get(Notes, { id: "S1" }, context);
-		await writeFile(
-			join(root, "notes", "label.ts"),
-			'throw new Error("evaluation failed");\nexport const label = "v2";\n',
-		);
-		await until(() => plugins.state.value.dirty.length > 0);
-		const built = await plugins.build(plugins.state.value.dirty, context);
-		const failed = (result: { steps: readonly { hosts: readonly RolloutHost[] }[] }) => {
-			const [entry] = result.steps[0]!.hosts;
-			return entry !== undefined && entry.kind === "reloaded"
-				? entry.report.failed.map(({ plugin }) => plugin)
-				: entry;
-		};
-		expect(failed(await plugins.rollout([workers.step("one")], built, context))).toEqual(["@test/notes"]);
-		expect(failed(await plugins.rollout([workers.step("two")], built, context))).toEqual(["@test/notes"]);
-		expect(plugins.state.value.dirty).toEqual(["@test/notes"]);
-		expect(notes.label.value).toBe("S1 v1");
-		notes.release();
-	});
-
-	it("two rollouts started together each ship their own build; the later one stays (Astra)", async () => {
-		const { server, workers, plugins, label } = await fleet();
-		const notes = await server.get(Notes, { id: "S1" }, context);
-		await label("v2");
-		const v2 = await plugins.build(["@test/notes"], context);
-		await label("v3");
-		const v3 = await plugins.build(["@test/notes"], context);
-		const results = await Promise.all([
-			plugins.rollout([workers.step("v2")], v2, context),
-			plugins.rollout([workers.step("v3")], v3, context),
-		]);
-		for (const result of results) {
-			expect(listed(result.steps[0]!.hosts)).toEqual([
-				["session|S1", { added: [], changed: ["@test/notes"], removed: [] }],
-			]);
-		}
-		await until(() => notes.label.value === "S1 v3");
-		notes.release();
-	});
-
-	it("reaps a worker that closed its own IPC channel and lives on: killed after the grace, a lost link its holder gets a new worker for (Sol)", async () => {
-		const { server, workers, behaviours, starts, errors } = await fleet();
-		behaviours.set("S1", { disconnectAndBlock: true });
-		const notes = await server.get(Notes, { id: "S1" }, context);
-		behaviours.delete("S1");
-		await until(() => errors.some(({ kind }) => kind === "worker_link_lost"), 10_000);
-		await until(() => starts.length === 2 && notes.state.value.kind === "live", 10_000);
-		expect(stateOf(workers.state.value, "S1")?.status).not.toBe("failed");
-		notes.release();
-	}, 25_000);
-
-	it("keeps no reload report once consumed: the reload queue settles to nothing (Sol)", async () => {
-		const env = await fleet();
-		const notes = await env.server.get(Notes, { id: "S1" }, context);
-		const report = await (async () => {
-			await env.label("v2");
-			const built = await env.plugins.build(["@test/notes"], context);
-			const result = await env.plugins.rollout([env.workers.step("workers")], built, context);
-			const [entry] = result.steps[0]!.hosts;
-			if (entry === undefined || entry.kind !== "reloaded") throw new Error("no report");
-			return new WeakRef(entry.report);
-		})();
-		await expectCollected(report);
-		notes.release();
-	});
-
-	it("keeps a worker's stderr out of the public state: only worker_failed carries its tail (Astra)", async () => {
-		const { server, workers, behaviours, errors } = await fleet();
-		behaviours.set("S1", { fatal: "boom secret-token-123" });
-		const notes = server.hold(Notes, { id: "S1" }, context);
-		await until(() => stateOf(workers.state.value, "S1")?.status === "failed");
-		expect(JSON.stringify(workers.state.value)).not.toContain("secret");
-		expect(JSON.stringify(notes.state.value)).not.toContain("secret");
-		const failure = errors.find(({ kind }) => kind === "worker_failed");
-		expect(failure).toMatchObject({ stderrTail: expect.stringContaining("secret-token-123") });
-		notes.release();
 	});
 });
 
@@ -849,7 +354,7 @@ describe("a worker's exit (decision \"A worker's exit is published after its lin
 		const log = { received: [] as string[], outcomes: [] as string[] };
 		const { server, workers, behaviours } = await fleet({
 			// Each report's transaction runs right after the exit was published.
-			facets: [{ name: "@test/reports", facet: reporting(log, { before: published.promise }) }],
+			facets: [{ name: "reports", facet: reporting(log, { before: published.promise }) }],
 			onError: (error) => {
 				if (error.kind === "worker_exited") published.resolve();
 			},
@@ -879,7 +384,7 @@ describe("a worker's exit (decision \"A worker's exit is published after its lin
 		let atExit: readonly string[] | undefined;
 		const { server, workers, starts, errors } = await fleet({
 			store,
-			facets: [{ name: "@test/reports", facet: reporting(log, { persist: true }) }],
+			facets: [{ name: "reports", facet: reporting(log, { persist: true }) }],
 			onError: (error) => {
 				if (error.kind === "worker_exited") atExit = journal?.lines.value;
 			},
@@ -917,7 +422,7 @@ describe("a worker's exit (decision \"A worker's exit is published after its lin
 		const log = { received: [] as string[], outcomes: [] as string[] };
 		const { server, workers } = await fleet({
 			store,
-			facets: [{ name: "@test/reports", facet: reporting(log, { persist: true }) }],
+			facets: [{ name: "reports", facet: reporting(log, { persist: true }) }],
 		});
 		const journal = await server.get(Journal, {}, context);
 		const control = await server.get(Control, { id: "S1" }, context);
@@ -953,7 +458,7 @@ describe("a worker's incarnation", () => {
 			const state = stateOf(workers?.state.value, "S1");
 			return `${state?.status} ${state?.incarnation === incarnation ? "known" : "unknown"}`;
 		};
-		const env = await fleet({ facets: [{ name: "@test/reports", facet: reporting(log, { seen }) }] });
+		const env = await fleet({ facets: [{ name: "reports", facet: reporting(log, { seen }) }] });
 		workers = env.workers;
 		env.behaviours.set("S1", { reportAtStart: "startup" });
 		// What the state's watchers are told, as `status known?`.

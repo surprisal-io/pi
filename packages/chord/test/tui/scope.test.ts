@@ -2,8 +2,8 @@
 // registries followed, one `changed` callback for every change, everything released at `dispose`, and the host's page
 // state shared by every scope (decision "Tutorial gaps" (1)), and messages in the host's language, a change redrawing
 // (decision "Messages and languages in the app kit"), an optimistic value shown while a call is pending (decision
-// "A call's answer follows its state"), and a reference read in one variant (decision "C15 stands; the UI bindings
-// follow the variant").
+// "A call's answer follows its state"), a reference read while live (`live`, slice 15 §1.5), and a registry usable at
+// the first draw, else read once usable (ERNDL-1744).
 
 import { describe, expect, it } from "vitest";
 import { BACKGROUND_CONTEXT as context } from "../../src/context/index.ts";
@@ -22,6 +22,7 @@ import {
 import { NO_TRANSLATIONS } from "../../src/surfaces/translations.ts";
 import { TuiScope } from "../../src/tui/scope.ts";
 import { Desk, desk, expectCollected } from "../support.ts";
+import { waitFor } from "../wait-for.ts";
 
 const Notes = local("test.notes", {
 	version: 1,
@@ -103,32 +104,86 @@ describe("a component's scope", () => {
 	});
 });
 
-describe('a scope\'s reference in one variant (decision "C15 stands; the UI bindings follow the variant")', () => {
-	it("reads it narrowed while live in the variant; a change of its variant calls changed, once per state", async () => {
+describe("a scope's registry (ERNDL-1744)", () => {
+	const Absent = defineRegistry<string, readonly string[]>("test.absent", { version: 1 });
+	/** Serves `Absent` with `contribution`, as a reload adding its provider does. */
+	const serving = (contribution: string) =>
+		defineFacet((h, self) => {
+			h.serve(Absent, { compose: (table) => table.map(({ value }) => value) });
+			self.contribute(Absent, contribution);
+		});
+
+	it("has a usable value at the first draw; disposed at once, its watch never starts", async () => {
+		const h = await host();
+		const scope = new TuiScope(h, () => {});
+		expect(scope.registry(Panels)()).toEqual(["notes"]);
+		// Before the watch is made: it must not start once made (an unhandled rejection otherwise).
+		scope.dispose();
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		await h.close(context);
+	});
+
+	it("has none for a registry nobody serves, then the value once a reload serves it", async () => {
+		const h = await host();
+		let changes = 0;
+		const scope = new TuiScope(h, () => changes++);
+		const absent = scope.registry(Absent);
+		const panels = scope.registry(Panels);
+		expect(absent()).toBeUndefined();
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		expect(absent()).toBeUndefined();
+		const before = changes;
+		await h.reload([{ name: "@test/absent", facet: serving("a") }], context);
+		await until(() => absent()?.[0] === "a" && changes > before);
+		// The reload removed `@test/notes`: `Panels` has no provider now, and shows nothing.
+		expect(panels()).toBeUndefined();
+		scope.dispose();
+		await h.close(context);
+	});
+
+	it("follows a reload's new composition; a scope opened after it reads it at its first draw", async () => {
+		const h = createHost({ onError: () => {} });
+		await h.load([{ name: "@test/absent", facet: serving("a") }], context);
+		let changes = 0;
+		const scope = new TuiScope(h, () => changes++);
+		const read = scope.registry(Absent);
+		expect(read()).toEqual(["a"]);
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		const before = changes;
+		await h.reload([{ name: "@test/absent", facet: serving("b") }], context);
+		await until(() => read()?.[0] === "b" && changes > before);
+		const next = new TuiScope(h, () => {});
+		expect(next.registry(Absent)()).toEqual(["b"]);
+		next.dispose();
+		scope.dispose();
+		await h.close(context);
+	});
+});
+
+describe("a scope's live reference (slice 15 §1.5)", () => {
+	it("reads it while live and while it rebinds; a change of its grant calls changed, once per state", async () => {
 		const { client, admit } = await desk();
 		let changes = 0;
 		const scope = new TuiScope(client, () => changes++);
 		const held = scope.hold(Desk, {});
-		const editor = scope.variant(held, "editor");
-		const reader = scope.variant(held, "reader");
-		expect(reader()).toBeUndefined();
-		await until(() => reader() === held);
-		expect(editor()).toBeUndefined();
+		const live = scope.live(held);
+		expect(live()).toBeUndefined();
+		await until(() => live() === held);
+		expect(held.write).toBeUndefined();
 		await new Promise((resolve) => setTimeout(resolve, 20));
 		const before = changes;
-		// Another allowed value while it is held: loading, then live in the other variant.
+		// Another allowed value while it is held: loading (still read: it was live), then live with `write`.
 		await admit("editor");
-		await until(() => editor() === held);
-		await editor()!.write("edited", context);
-		expect(reader()).toBeUndefined();
+		await until(() => live()?.write !== undefined);
+		await live()!.write!("edited", context);
 		await new Promise((resolve) => setTimeout(resolve, 20));
 		// One watch of the reference's state, whoever asked for it: a redraw per state.
 		expect(changes - before).toBe(2);
 		await admit("none");
 		await until(() => held.state.value.kind === "failed");
-		expect(editor()).toBeUndefined();
+		expect(live()).toBeUndefined();
 		scope.dispose();
-		expect(editor()).toBeUndefined();
+		expect(live()).toBeUndefined();
 	});
 
 	it("follows a reference the scope does not hold, until dispose", async () => {
@@ -136,18 +191,18 @@ describe('a scope\'s reference in one variant (decision "C15 stands; the UI bind
 		let changes = 0;
 		const scope = new TuiScope(client, () => changes++);
 		const held = client.hold(Desk, {}, context);
-		const editor = scope.variant(held, "editor");
+		const live = scope.live(held);
 		await until(() => held.state.value.kind === "live");
 		const before = changes;
 		await admit("editor");
-		await until(() => editor() === held && changes > before);
+		await until(() => live()?.write !== undefined && changes > before);
 		scope.dispose();
 		const after = changes;
 		await admit("reader");
-		await until(() => held.variant === "reader" && held.state.value.kind === "live");
+		await until(() => held.write === undefined && held.state.value.kind === "live");
 		expect(changes).toBe(after);
-		expect(editor()).toBeUndefined();
 		held.release();
+		expect(live()).toBeUndefined();
 	});
 
 	it("keeps no reference its holder released, while the scope lives (GC)", async () => {
@@ -155,8 +210,8 @@ describe('a scope\'s reference in one variant (decision "C15 stands; the UI bind
 		const scope = new TuiScope(client, () => {});
 		const released = await (async () => {
 			const held = client.hold(Desk, {}, context);
-			const reader = scope.variant(held, "reader");
-			await until(() => reader() === held);
+			const live = scope.live(held);
+			await until(() => live() === held);
 			held.release();
 			return new WeakRef(held);
 		})();
@@ -327,5 +382,41 @@ describe("a scope's messages", () => {
 		hostLanguage(h).set(createLanguage("en", NO_TRANSLATIONS, () => {}));
 		expect(changes).toBe(1);
 		await h.close(context);
+	});
+	it("keeps no language of its own: one the host replaced is collected while the scope lives (hot swap)", async () => {
+		const h = await host();
+		const notes = defineMessages("notes", { en: { title: "Notes" }, de: { title: "Notizen" } });
+		const scope = new TuiScope(h, () => {});
+		const t = scope.messages(notes);
+		const first = setLanguage(h, "en");
+		expect(t("title")).toBe("Notes");
+		// Replaced with no call since: nothing of the scope keeps the one `t` last rendered in.
+		setLanguage(h, "de");
+		await expectCollected(first);
+		expect(t("title")).toBe("Notizen");
+		scope.dispose();
+		await h.close(context);
+	});
+});
+
+/** Sets `host`'s language to a new one for `locale`; a weak reference to it. */
+function setLanguage(host: Parameters<typeof hostLanguage>[0], locale: string): WeakRef<object> {
+	const language = createLanguage(locale, NO_TRANSLATIONS, () => {});
+	hostLanguage(host).set(language);
+	return new WeakRef(language);
+}
+
+describe("live after a link drop before a redraw (review round 2, Sol 5)", () => {
+	it("returns the reference loading again after it was live, though no redraw read it live", async () => {
+		const { client, server } = await desk();
+		const scope = new TuiScope(client, () => {});
+		const held = scope.hold(Desk, {});
+		const live = scope.live(held);
+		await waitFor(async () => expect(await (() => held.state.value.kind)()).toBe("live"));
+		await server.close(context);
+		await waitFor(async () => expect(await (() => held.state.value.kind)()).toBe("loading"));
+		expect(live()).toBe(held);
+		scope.dispose();
+		await client.close(context);
 	});
 });

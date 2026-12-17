@@ -1,7 +1,8 @@
 import { Type } from "typebox";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { convertMessages } from "../src/api/openai-completions.ts";
-import { getModel, normalizeContext, stream, streamSimple } from "../src/compat.ts";
+import { getModel, normalizeContext, streamSimple } from "../src/compat.ts";
+import { getSupportedThinkingLevels } from "../src/models.ts";
 import type { AssistantMessage, Model, SimpleStreamOptions, Tool, ToolResultMessage } from "../src/types.ts";
 
 const mockState = vi.hoisted(() => ({
@@ -281,7 +282,7 @@ describe("openai-completions tool_choice", () => {
 	});
 
 	it("preserves strict tools for capable built-in Chat Completions models", async () => {
-		const model = getModel("groq", "openai/gpt-oss-20b")!;
+		const model = getModel("deepseek", "deepseek-v4-pro")!;
 		expect(model.compat?.supportsStrictMode).toBe(true);
 		const tool: Tool = {
 			name: "ping",
@@ -316,6 +317,42 @@ describe("openai-completions tool_choice", () => {
 		expect(functionTool?.parameters?.required).toEqual(["required", "optional"]);
 	});
 
+	it("sends non-strict tools to Groq, which does not constrain tool call arguments", async () => {
+		const model = getModel("groq", "openai/gpt-oss-20b")!;
+		expect(model.compat?.supportsStrictMode).toBe(false);
+		const tool: Tool = {
+			name: "ping",
+			description: "Ping tool",
+			parameters: Type.Object({
+				required: Type.String(),
+				optional: Type.Optional(Type.String()),
+			}),
+			constrainedSampling: { type: "json_schema", strict: "prefer" },
+		};
+		let payload: unknown;
+
+		await streamSimple(
+			model,
+			{
+				messages: [{ role: "user", content: "Call ping", timestamp: Date.now() }],
+				tools: [tool],
+			},
+			{
+				apiKey: "test",
+				onPayload: (params: unknown) => {
+					payload = params;
+				},
+			},
+		).result();
+
+		const params = (payload ?? mockState.lastParams) as {
+			tools?: Array<{ function?: { strict?: boolean; parameters?: { required?: string[] } } }>;
+		};
+		const functionTool = params.tools?.[0]?.function;
+		expect(functionTool).not.toHaveProperty("strict");
+		expect(functionTool?.parameters?.required).toEqual(["required"]);
+	});
+
 	it("keeps normal reasoning_effort for groq models without compat mapping", async () => {
 		const model = getModel("groq", "openai/gpt-oss-20b")!;
 		let payload: unknown;
@@ -345,7 +382,7 @@ describe("openai-completions tool_choice", () => {
 	});
 
 	it("enables tool_stream for supported z.ai models with tools", async () => {
-		const model = getModel("zai", "glm-5.2")!;
+		const model = getModel("zai", "glm-5.4")!;
 		const tools: Tool[] = [
 			{
 				name: "ping",
@@ -382,27 +419,12 @@ describe("openai-completions tool_choice", () => {
 	});
 
 	it("stores z.ai tool_stream support in model compat metadata", () => {
-		expect(getModel("zai", "glm-4.7")?.compat?.zaiToolStream).toBe(true);
-		expect(getModel("zai", "glm-4.7")?.compat?.zaiToolStream).toBe(true);
-		expect(getModel("zai", "glm-5-turbo")?.compat?.zaiToolStream).toBe(true);
-		expect(getModel("zai", "glm-5.2")?.compat?.zaiToolStream).toBe(true);
+		for (const modelId of ["glm-5.3", "glm-5.3-flash", "glm-5.4"] as const) {
+			expect(getModel("zai", modelId)?.compat?.zaiToolStream).toBe(true);
+		}
 	});
 
 	it("stores z.ai effort metadata", () => {
-		for (const modelId of ["glm-5.2", "glm-5.2-highspeed"] as const) {
-			const model = getModel("zai", modelId)!;
-			expect(model.compat?.supportsReasoningEffort).toBe(true);
-			expect(model.thinkingLevelMap).toEqual({
-				off: "none",
-				minimal: null,
-				low: null,
-				medium: null,
-				high: "high",
-				xhigh: null,
-				max: "max",
-			});
-		}
-
 		for (const provider of ["zai", "zai-coding-cn"] as const) {
 			const glm53 = getModel(provider, "glm-5.3")!;
 			expect(glm53.compat?.supportsReasoningEffort).toBe(true);
@@ -418,10 +440,10 @@ describe("openai-completions tool_choice", () => {
 		}
 	});
 
-	it("maps z.ai GLM-5.2 thinking levels to reasoning_effort", async () => {
-		const model = getModel("zai", "glm-5.2")!;
+	it("maps z.ai GLM-5.3 thinking levels to reasoning_effort", async () => {
+		const model = getModel("zai", "glm-5.3")!;
 		const cases = [
-			{ reasoning: "low", effort: "high" },
+			{ reasoning: "low", effort: "low" },
 			{ reasoning: "medium", effort: "high" },
 			{ reasoning: "high", effort: "high" },
 			{ reasoning: "max", effort: "max" },
@@ -457,12 +479,12 @@ describe("openai-completions tool_choice", () => {
 	});
 
 	it("preserves z.ai thinking when replaying reasoning_content", async () => {
-		const model = getModel("zai", "glm-5.2")!;
+		const model = getModel("zai", "glm-5.4")!;
 		const assistantMessage: AssistantMessage = {
 			role: "assistant",
 			api: "openai-completions",
 			provider: "zai",
-			model: "glm-5.2",
+			model: "glm-5.4",
 			content: [
 				{ type: "thinking", thinking: "prior reasoning", thinkingSignature: "reasoning_content" },
 				{ type: "toolCall", id: "call_1", name: "read", arguments: { path: "README.md" } },
@@ -516,8 +538,8 @@ describe("openai-completions tool_choice", () => {
 		expect(params.thinking).toEqual({ type: "enabled", clear_thinking: false });
 	});
 
-	it("omits z.ai GLM-5.2 reasoning_effort when thinking is off", async () => {
-		const model = getModel("zai", "glm-5.2")!;
+	it("omits z.ai GLM-5.3 reasoning_effort when thinking is off", async () => {
+		const model = getModel("zai", "glm-5.4")!;
 		let payload: unknown;
 
 		await streamSimple(
@@ -545,7 +567,7 @@ describe("openai-completions tool_choice", () => {
 	});
 
 	it("respects explicit z.ai tool_stream compat override", async () => {
-		const baseModel = getModel("zai", "glm-5.2")!;
+		const baseModel = getModel("zai", "glm-5.4")!;
 		const model = {
 			...baseModel,
 			compat: {
@@ -589,7 +611,7 @@ describe("openai-completions tool_choice", () => {
 	});
 
 	it("omits tool_stream when no tools are provided", async () => {
-		const model = getModel("zai", "glm-5.2")!;
+		const model = getModel("zai", "glm-5.4")!;
 		let payload: unknown;
 
 		await streamSimple(
@@ -631,7 +653,7 @@ describe("openai-completions tool_choice", () => {
 			},
 		];
 
-		const model = getModel("zai", "glm-5.2")!;
+		const model = getModel("zai", "glm-5.4")!;
 		const response = await streamSimple(
 			model,
 			{
@@ -1505,7 +1527,7 @@ describe("openai-completions tool_choice", () => {
 	});
 
 	it("sends max_tokens for Z.AI completions models", async () => {
-		const cases = [getModel("zai", "glm-5-turbo")!, getModel("zai", "glm-5.2")!] as const;
+		const cases = [getModel("zai", "glm-5.3-flash")!, getModel("zai", "glm-5.4")!] as const;
 
 		for (const model of cases) {
 			expect(model.compat?.maxTokensField).toBe("max_tokens");
@@ -1694,7 +1716,7 @@ describe("openai-completions tool_choice", () => {
 			},
 		];
 
-		const model = getModel("github-copilot", "gemini-4-argon")!;
+		const model = getModel("github-copilot", "gemini-4-carbon")!;
 		const response = await streamSimple(
 			model,
 			{
@@ -1715,7 +1737,7 @@ describe("openai-completions tool_choice", () => {
 
 	// #12019
 	it("sends reasoning_effort for GitHub Copilot completions models with effort levels", async () => {
-		const model = getModel("github-copilot", "gemini-4-argon")!;
+		const model = getModel("github-copilot", "gemini-4-carbon")!;
 
 		expect((await captureSimpleParams(model, "low")).reasoning_effort).toBe("low");
 		expect((await captureSimpleParams(model, "high")).reasoning_effort).toBe("high");
@@ -1825,18 +1847,17 @@ describe("openai-completions tool_choice", () => {
 	});
 
 	it("uses Ant Ling compatibility metadata", async () => {
-		const model = getModel("ant-ling", "Ring-2.6-1T")!;
+		const model = getModel("ant-ling", "Ling-3.1-flash")!;
 		let payload: unknown;
 
 		expect(model.compat).toMatchObject({
 			supportsStore: false,
 			supportsReasoningEffort: false,
 			maxTokensField: "max_tokens",
-			thinkingFormat: "ant-ling",
+			thinkingFormat: "deepseek",
+			supportsStrictMode: true,
 			supportsLongCacheRetention: false,
 		});
-		expect(model.compat?.supportsStrictMode).toBe(true);
-		expect(model.compat?.requiresReasoningContentOnAssistantMessages).toBeUndefined();
 
 		await streamSimple(
 			model,
@@ -1860,7 +1881,7 @@ describe("openai-completions tool_choice", () => {
 			max_tokens?: number;
 			max_completion_tokens?: number;
 			messages?: Array<{ role?: string }>;
-			reasoning?: { effort?: string };
+			thinking?: { type?: string };
 			reasoning_effort?: string;
 			store?: boolean;
 			prompt_cache_key?: string;
@@ -1869,48 +1890,34 @@ describe("openai-completions tool_choice", () => {
 		expect(params.max_tokens).toBe(123);
 		expect(params.max_completion_tokens).toBeUndefined();
 		expect(params.messages?.[0]?.role).toBe("system");
-		expect(params.reasoning).toEqual({ effort: "high" });
+		expect(params.thinking).toEqual({ type: "enabled" });
 		expect(params.reasoning_effort).toBeUndefined();
 		expect(params.store).toBeUndefined();
 		expect(params.prompt_cache_key).toBeUndefined();
 		expect(params.prompt_cache_retention).toBeUndefined();
 	});
 
-	it("omits Ant Ling reasoning for unmapped direct reasoning efforts and non-reasoning models", async () => {
-		const ring = getModel("ant-ling", "Ring-2.6-1T")!;
-		let payload: unknown;
+	it("sends identical requests for the deprecated ant-ling format and deepseek", async () => {
+		const model = getModel("ant-ling", "Ling-3.1-flash")!;
+		const legacy = { ...model, compat: { ...model.compat, thinkingFormat: "ant-ling" } } as const;
+		for (const reasoning of [undefined, "high"] as const) {
+			expect(await captureSimpleParams(legacy, reasoning)).toEqual(await captureSimpleParams(model, reasoning));
+		}
+	});
 
-		await stream(
-			ring,
-			{
-				messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-			},
-			{
-				apiKey: "test",
-				reasoningEffort: "medium",
-				onPayload: (params: unknown) => {
-					payload = params;
-				},
-			},
-		).result();
+	// Ant Ling thinks by default; only thinking.type "disabled" turns it off.
+	it("toggles Ant Ling thinking on or off for every thinking level", async () => {
+		const model = getModel("ant-ling", "Ling-3.1-flash")!;
+		expect(getSupportedThinkingLevels(model)).toEqual(["off", "high"]);
 
-		expect((payload ?? mockState.lastParams) as { reasoning?: unknown }).not.toHaveProperty("reasoning");
+		for (const reasoning of ["minimal", "low", "medium", "high", "xhigh"] as const) {
+			const params = await captureSimpleParams(model, reasoning);
+			expect(params.thinking).toEqual({ type: "enabled" });
+			expect(params.reasoning_effort).toBeUndefined();
+		}
 
-		const ling = getModel("ant-ling", "Ling-2.6-flash")!;
-		await streamSimple(
-			ling,
-			{
-				messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-			},
-			{
-				apiKey: "test",
-				reasoning: "high",
-				onPayload: (params: unknown) => {
-					payload = params;
-				},
-			},
-		).result();
-
-		expect((payload ?? mockState.lastParams) as { reasoning?: unknown }).not.toHaveProperty("reasoning");
+		const off = await captureSimpleParams(model, undefined);
+		expect(off.thinking).toEqual({ type: "disabled" });
+		expect(off.reasoning_effort).toBeUndefined();
 	});
 });
