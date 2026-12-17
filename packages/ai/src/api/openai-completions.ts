@@ -72,6 +72,7 @@ import {
 	resolveJsonSchemaStrictSampling,
 } from "./constrained-sampling.ts";
 import { buildCopilotDynamicHeaders, hasCopilotVisionInput } from "./github-copilot-headers.ts";
+import { guardAssistantEventStream, hasStreamIdleTimeoutGuard, notifyStreamActivity } from "./lazy.ts";
 import {
 	appendOpenAIReasoningDetail,
 	type CompletionsThinkingSignature,
@@ -215,6 +216,33 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 	context: TranscriptContext,
 	options?: OpenAICompletionsOptions,
 ): AssistantMessageEventStream => {
+	if (
+		hasStreamIdleTimeoutGuard(options?.signal) ||
+		(options?.streamIdleTimeoutMs === undefined && options?.streamFirstEventTimeoutMs === undefined)
+	) {
+		return streamOpenAICompletionsUnwrapped(model, context, options);
+	}
+	return guardAssistantEventStream(
+		model,
+		(signal) =>
+			streamOpenAICompletionsUnwrapped(
+				model,
+				context,
+				signal === options?.signal ? options : { ...options, signal },
+			),
+		{
+			signal: options?.signal,
+			streamIdleTimeoutMs: options?.streamIdleTimeoutMs,
+			streamFirstEventTimeoutMs: options?.streamFirstEventTimeoutMs,
+		},
+	);
+};
+
+function streamOpenAICompletionsUnwrapped(
+	model: Model<"openai-completions">,
+	context: TranscriptContext,
+	options?: OpenAICompletionsOptions,
+): AssistantMessageEventStream {
 	const stream = new AssistantMessageEventStream();
 	const normalizedContext = resolveTranscript(context, getCompat(model).supportsMidConvoSystemMessages);
 
@@ -471,6 +499,7 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 				}
 				if (chunk.usage) {
 					output.usage = parseChunkUsage(chunk.usage, model);
+					notifyStreamActivity(options?.signal);
 				}
 
 				const choice = Array.isArray(chunk.choices) ? chunk.choices[0] : undefined;
@@ -480,6 +509,7 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 				// in choice.usage instead of the standard chunk.usage
 				if (!chunk.usage && (choice as any).usage) {
 					output.usage = parseChunkUsage((choice as any).usage, model);
+					notifyStreamActivity(options?.signal);
 				}
 
 				if (isOpenRouter) {
@@ -647,7 +677,7 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 	})();
 
 	return stream;
-};
+}
 
 export const streamSimple: StreamFunction<"openai-completions", SimpleStreamOptions> = (
 	model: Model<"openai-completions">,

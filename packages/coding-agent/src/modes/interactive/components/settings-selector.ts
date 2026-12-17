@@ -74,6 +74,8 @@ export interface SettingsConfig {
 	transport: Transport;
 	sessionShareDestination: SessionShareDestination;
 	httpIdleTimeoutMs: number;
+	streamIdleTimeoutMs: number;
+	streamFirstEventTimeoutMs: number;
 	cacheWarmingMode: CacheWarmingMode;
 	thinkingLevel: ThinkingLevel;
 	availableThinkingLevels: ThinkingLevel[];
@@ -116,6 +118,8 @@ export interface SettingsCallbacks {
 	onTransportChange: (transport: Transport) => void;
 	onSessionShareDestinationChange: (destination: SessionShareDestination) => void;
 	onHttpIdleTimeoutMsChange: (timeoutMs: number) => void;
+	onStreamIdleTimeoutMsChange: (timeoutMs: number) => void;
+	onStreamFirstEventTimeoutMsChange: (timeoutMs: number) => void;
 	onCacheWarmingModeChange: (mode: CacheWarmingMode) => void;
 	onModelThinkingLevelChange: (provider: string, modelId: string, level: ThinkingLevel) => void;
 	onModelThinkingLevelRemove: (provider: string, modelId: string) => void;
@@ -562,6 +566,22 @@ export class SettingsSelectorComponent extends Container {
 				values: HTTP_IDLE_TIMEOUT_CHOICES.map((choice) => choice.label),
 			},
 			{
+				id: "stream-idle-timeout",
+				label: "Stream idle timeout",
+				description:
+					"Maximum silence between meaningful streamed response events (keep-alives do not count) before aborting and retrying.",
+				currentValue: formatHttpIdleTimeoutMs(config.streamIdleTimeoutMs),
+				values: HTTP_IDLE_TIMEOUT_CHOICES.map((choice) => choice.label),
+			},
+			{
+				id: "stream-first-event-timeout",
+				label: "Stream first-event timeout",
+				description:
+					"Maximum wait before the first meaningful streamed response event (keep-alives do not count). Keep high for slow reasoning models.",
+				currentValue: formatHttpIdleTimeoutMs(config.streamFirstEventTimeoutMs),
+				values: HTTP_IDLE_TIMEOUT_CHOICES.map((choice) => choice.label),
+			},
+			{
 				id: "cache-warming-mode",
 				label: "Cache warming",
 				description:
@@ -963,6 +983,20 @@ export class SettingsSelectorComponent extends Container {
 						const choice = HTTP_IDLE_TIMEOUT_CHOICES.find((item) => item.label === newValue);
 						if (choice) {
 							callbacks.onHttpIdleTimeoutMsChange(choice.timeoutMs);
+						}
+						break;
+					}
+					case "stream-idle-timeout": {
+						const choice = HTTP_IDLE_TIMEOUT_CHOICES.find((item) => item.label === newValue);
+						if (choice) {
+							callbacks.onStreamIdleTimeoutMsChange(choice.timeoutMs);
+						}
+						break;
+					}
+					case "stream-first-event-timeout": {
+						const choice = HTTP_IDLE_TIMEOUT_CHOICES.find((item) => item.label === newValue);
+						if (choice) {
+							callbacks.onStreamFirstEventTimeoutMsChange(choice.timeoutMs);
 						}
 						break;
 					}

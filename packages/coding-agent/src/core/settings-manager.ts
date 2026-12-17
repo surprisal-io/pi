@@ -1,5 +1,5 @@
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { Model } from "@earendil-works/pi-ai";
+import { DEFAULT_STREAM_IDLE_TIMEOUT_MS, type Model, resolveStreamIdleTimeouts } from "@earendil-works/pi-ai";
 import type { ScrollViewScrollbar, TerminalCapabilities, WheelScrollLines } from "@earendil-works/pi-tui";
 import { randomUUID } from "crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
@@ -961,6 +961,36 @@ export class SettingsManager {
 		}
 		this.globalSettings.httpIdleTimeoutMs = Math.floor(timeoutMs);
 		this.markModified("httpIdleTimeoutMs");
+		this.save();
+	}
+
+	getStreamIdleTimeoutMs(): number {
+		return (
+			parseTimeoutSetting(this.settings.streamIdleTimeoutMs, "streamIdleTimeoutMs") ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS
+		);
+	}
+
+	setStreamIdleTimeoutMs(timeoutMs: number): void {
+		if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
+			throw new Error(`Invalid streamIdleTimeoutMs setting: ${String(timeoutMs)}`);
+		}
+		this.globalSettings.streamIdleTimeoutMs = Math.floor(timeoutMs);
+		this.markModified("streamIdleTimeoutMs");
+		this.save();
+	}
+
+	getStreamFirstEventTimeoutMs(): number {
+		const explicit = parseTimeoutSetting(this.settings.streamFirstEventTimeoutMs, "streamFirstEventTimeoutMs");
+		if (explicit !== undefined) return explicit;
+		return resolveStreamIdleTimeouts({ streamIdleTimeoutMs: this.getStreamIdleTimeoutMs() }).firstEventTimeoutMs;
+	}
+
+	setStreamFirstEventTimeoutMs(timeoutMs: number): void {
+		if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
+			throw new Error(`Invalid streamFirstEventTimeoutMs setting: ${String(timeoutMs)}`);
+		}
+		this.globalSettings.streamFirstEventTimeoutMs = Math.floor(timeoutMs);
+		this.markModified("streamFirstEventTimeoutMs");
 		this.save();
 	}
 

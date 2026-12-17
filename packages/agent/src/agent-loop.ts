@@ -9,6 +9,7 @@ import {
 	EventStream,
 	getCurrentTools,
 	getToolStateChanges,
+	guardAssistantEventStream,
 	mergeClientIdentity,
 	normalizeContext,
 	PI_ATTRIBUTION,
@@ -409,12 +410,21 @@ async function streamAssistantResponse(
 	const resolvedApiKey =
 		(config.getApiKey ? await config.getApiKey(config.model.provider) : undefined) || config.apiKey;
 
-	const response = await streamFunction(config.model, llmContext, {
-		...config,
-		apiKey: resolvedApiKey,
-		identity: mergeClientIdentity(DEFAULT_AGENT_IDENTITY, config.identity),
-		signal,
-	});
+	const response = guardAssistantEventStream(
+		config.model,
+		(effectiveSignal) =>
+			streamFunction(config.model, llmContext, {
+				...config,
+				apiKey: resolvedApiKey,
+				identity: mergeClientIdentity(DEFAULT_AGENT_IDENTITY, config.identity),
+				signal: effectiveSignal,
+			}),
+		{
+			signal,
+			streamIdleTimeoutMs: config.streamIdleTimeoutMs,
+			streamFirstEventTimeoutMs: config.streamFirstEventTimeoutMs,
+		},
+	);
 	// Record the requested level, whichever stream function answered.
 	const result = async () => Object.assign(await response.result(), { thinkingLevel: config.reasoning ?? "off" });
 

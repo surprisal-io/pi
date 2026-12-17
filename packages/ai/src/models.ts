@@ -1,4 +1,4 @@
-import { lazyStream } from "./api/lazy.ts";
+import { guardAssistantEventStream, lazyStream } from "./api/lazy.ts";
 import { defaultProviderAuthContext as defaultAuthContext } from "./auth/context.ts";
 import { InMemoryCredentialStore } from "./auth/credential-store.ts";
 import {
@@ -964,19 +964,24 @@ class ModelsImpl implements MutableModels {
 		options?: ModelsApiStreamOptions<TApi>,
 	): AssistantMessageEventStream {
 		const transcript = normalizeContext(context);
-		return lazyStream(
-			model,
-			async () => {
-				const provider = this.requireChatProvider(model);
-				const { requestModel, requestOptions } = await this.applyAuth(
-					model,
-					options as ModelsApiStreamOptions<Api> | undefined,
-				);
-				return provider.stream(requestModel, transcript, requestOptions as ApiStreamOptions<TApi>);
-			},
-			observeModelRequest(model, options, false),
-			options?.signal,
-		);
+		const observer = observeModelRequest(model, options, false);
+		const run = async (signal: AbortSignal | undefined) => {
+			const provider = this.requireChatProvider(model);
+			const effectiveOptions = (signal === options?.signal ? options : { ...options, signal }) as
+				| ModelsApiStreamOptions<Api>
+				| undefined;
+			const { requestModel, requestOptions } = await this.applyAuth(model, effectiveOptions);
+			return provider.stream(requestModel, transcript, requestOptions as ApiStreamOptions<TApi>);
+		};
+		if (options?.streamIdleTimeoutMs !== undefined || options?.streamFirstEventTimeoutMs !== undefined) {
+			return guardAssistantEventStream(model, run, {
+				signal: options.signal,
+				observer,
+				streamIdleTimeoutMs: options.streamIdleTimeoutMs,
+				streamFirstEventTimeoutMs: options.streamFirstEventTimeoutMs,
+			});
+		}
+		return lazyStream(model, () => run(options?.signal), observer, options?.signal);
 	}
 
 	async complete<TApi extends Api>(
@@ -989,16 +994,22 @@ class ModelsImpl implements MutableModels {
 
 	streamSimple(model: Model<Api>, context: Context, options?: ModelsSimpleStreamOptions): AssistantMessageEventStream {
 		const transcript = normalizeContext(context);
-		return lazyStream(
-			model,
-			async () => {
-				const provider = this.requireChatProvider(model);
-				const { requestModel, requestOptions } = await this.applyAuth(model, options);
-				return provider.streamSimple(requestModel, transcript, requestOptions as SimpleStreamOptions);
-			},
-			observeModelRequest(model, options, false),
-			options?.signal,
-		);
+		const observer = observeModelRequest(model, options, false);
+		const run = async (signal: AbortSignal | undefined) => {
+			const provider = this.requireChatProvider(model);
+			const effectiveOptions = signal === options?.signal ? options : { ...options, signal };
+			const { requestModel, requestOptions } = await this.applyAuth(model, effectiveOptions);
+			return provider.streamSimple(requestModel, transcript, requestOptions as SimpleStreamOptions);
+		};
+		if (options?.streamIdleTimeoutMs !== undefined || options?.streamFirstEventTimeoutMs !== undefined) {
+			return guardAssistantEventStream(model, run, {
+				signal: options.signal,
+				observer,
+				streamIdleTimeoutMs: options.streamIdleTimeoutMs,
+				streamFirstEventTimeoutMs: options.streamFirstEventTimeoutMs,
+			});
+		}
+		return lazyStream(model, () => run(options?.signal), observer, options?.signal);
 	}
 
 	async completeSimple(

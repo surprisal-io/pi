@@ -72,6 +72,8 @@ export function buildBaseOptions(
 		onProviderStreamEvent: options?.onProviderStreamEvent,
 		timeoutMs: options?.timeoutMs,
 		websocketConnectTimeoutMs: options?.websocketConnectTimeoutMs,
+		streamIdleTimeoutMs: options?.streamIdleTimeoutMs,
+		streamFirstEventTimeoutMs: options?.streamFirstEventTimeoutMs,
 		maxRetries: options?.maxRetries,
 		maxRetryDelayMs: options?.maxRetryDelayMs,
 		metadata: options?.metadata,

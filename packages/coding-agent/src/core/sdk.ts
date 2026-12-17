@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { Agent, type AgentMessage, setDefaultStreamFn, type ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { ModelsSimpleStreamOptions } from "@earendil-works/pi-ai";
+import { type ModelsSimpleStreamOptions, resolveStreamIdleTimeouts } from "@earendil-works/pi-ai";
 import { clampThinkingLevel, type Message, type Model, streamSimple } from "@earendil-works/pi-ai/compat";
 import { getAgentDir } from "../config.ts";
 import { resolvePath } from "../utils/paths.ts";
@@ -101,6 +101,10 @@ export interface CreateAgentSessionOptions {
 
 	/** Settings manager. Default: SettingsManager.create(cwd, agentDir) */
 	settingsManager?: SettingsManager;
+	/** Optional override for maximum idle time in ms between meaningful stream events (`0` disables). */
+	streamIdleTimeoutMs?: number;
+	/** Optional override for maximum wait in ms before the first meaningful stream event (`0` disables). */
+	streamFirstEventTimeoutMs?: number;
 	/** Session start event metadata for extension runtime startup. */
 	sessionStartEvent?: SessionStartEvent;
 }
@@ -337,17 +341,31 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		() => settingsManager.getCacheWarmingMode(),
 		async (event) => extensionRunnerRef.current?.emitCacheWarmingDecision(event) ?? event.action,
 	);
-	const buildRequestOptions = (options: ModelsSimpleStreamOptions = {}): ModelsSimpleStreamOptions => {
+	const resolveSessionStreamTimeouts = () => {
+		const streamIdleTimeoutMs = options.streamIdleTimeoutMs ?? settingsManager.getStreamIdleTimeoutMs();
+		const streamFirstEventTimeoutMs =
+			options.streamFirstEventTimeoutMs ??
+			(options.streamIdleTimeoutMs !== undefined
+				? resolveStreamIdleTimeouts({ streamIdleTimeoutMs: options.streamIdleTimeoutMs }).firstEventTimeoutMs
+				: settingsManager.getStreamFirstEventTimeoutMs());
+		return { streamIdleTimeoutMs, streamFirstEventTimeoutMs };
+	};
+	const buildRequestOptions = (requestOptions: ModelsSimpleStreamOptions = {}): ModelsSimpleStreamOptions => {
 		const providerRetrySettings = settingsManager.getProviderRetrySettings();
 		const httpIdleTimeoutMs = settingsManager.getHttpIdleTimeoutMs();
 		const effectiveTimeoutMs = httpIdleTimeoutMs === 0 ? 2147483647 : httpIdleTimeoutMs;
+		const streamTimeouts = resolveSessionStreamTimeouts();
 		const headerRunner = extensionRunnerRef.current;
 		return {
-			...options,
-			timeoutMs: options.timeoutMs ?? providerRetrySettings.timeoutMs ?? effectiveTimeoutMs,
-			websocketConnectTimeoutMs: options.websocketConnectTimeoutMs ?? settingsManager.getWebSocketConnectTimeoutMs(),
-			maxRetries: options.maxRetries ?? providerRetrySettings.maxRetries,
-			maxRetryDelayMs: options.maxRetryDelayMs ?? providerRetrySettings.maxRetryDelayMs,
+			...requestOptions,
+			timeoutMs: requestOptions.timeoutMs ?? providerRetrySettings.timeoutMs ?? effectiveTimeoutMs,
+			websocketConnectTimeoutMs:
+				requestOptions.websocketConnectTimeoutMs ?? settingsManager.getWebSocketConnectTimeoutMs(),
+			streamIdleTimeoutMs: requestOptions.streamIdleTimeoutMs ?? streamTimeouts.streamIdleTimeoutMs,
+			streamFirstEventTimeoutMs:
+				requestOptions.streamFirstEventTimeoutMs ?? streamTimeouts.streamFirstEventTimeoutMs,
+			maxRetries: requestOptions.maxRetries ?? providerRetrySettings.maxRetries,
+			maxRetryDelayMs: requestOptions.maxRetryDelayMs ?? providerRetrySettings.maxRetryDelayMs,
 			// Replaces the agent loop's default identity.
 			identity: getClientIdentity(),
 			transformHeaders: async (headers) =>
@@ -435,6 +453,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		transport: settingsManager.getTransport(),
 		thinkingBudgets: settingsManager.getThinkingBudgets(),
 		maxRetryDelayMs: settingsManager.getProviderRetrySettings().maxRetryDelayMs,
+		...resolveSessionStreamTimeouts(),
 	});
 	// This stream resolves auth through modelRuntime, so summaries must not pre-resolve it (#11520).
 	markRuntimeStreamFunction(agent.streamFunction, modelRuntime);

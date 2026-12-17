@@ -1,3 +1,4 @@
+import { DEFAULT_STREAM_FIRST_EVENT_TIMEOUT_MS, DEFAULT_STREAM_IDLE_TIMEOUT_MS } from "@earendil-works/pi-ai";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { homedir } from "os";
 import { join } from "path";
@@ -488,6 +489,52 @@ describe("SettingsManager", () => {
 			const manager = SettingsManager.create(projectDir, agentDir);
 
 			expect(() => manager.getHttpIdleTimeoutMs()).toThrow("Invalid httpIdleTimeoutMs setting");
+		});
+	});
+
+	describe("streamIdleTimeoutMs and streamFirstEventTimeoutMs", () => {
+		it("should use 2 min inter-event and 5 min first-event defaults", () => {
+			const manager = SettingsManager.create(projectDir, agentDir);
+			expect(manager.getStreamIdleTimeoutMs()).toBe(DEFAULT_STREAM_IDLE_TIMEOUT_MS);
+			expect(manager.getStreamFirstEventTimeoutMs()).toBe(DEFAULT_STREAM_FIRST_EVENT_TIMEOUT_MS);
+		});
+
+		it("should support numeric values, disabled string, and disabling both when streamIdleTimeoutMs is 0", () => {
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ streamIdleTimeoutMs: "disabled" }));
+			const disabled = SettingsManager.create(projectDir, agentDir);
+			expect(disabled.getStreamIdleTimeoutMs()).toBe(0);
+			expect(disabled.getStreamFirstEventTimeoutMs()).toBe(0);
+
+			writeFileSync(
+				join(agentDir, "settings.json"),
+				JSON.stringify({ streamIdleTimeoutMs: 45000, streamFirstEventTimeoutMs: 90000 }),
+			);
+			const custom = SettingsManager.create(projectDir, agentDir);
+			expect(custom.getStreamIdleTimeoutMs()).toBe(45000);
+			expect(custom.getStreamFirstEventTimeoutMs()).toBe(90000);
+		});
+
+		it("should reject invalid timeout values", () => {
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ streamIdleTimeoutMs: -1 }));
+			expect(() => SettingsManager.create(projectDir, agentDir).getStreamIdleTimeoutMs()).toThrow(
+				"Invalid streamIdleTimeoutMs setting",
+			);
+
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ streamFirstEventTimeoutMs: "nope" }));
+			expect(() => SettingsManager.create(projectDir, agentDir).getStreamFirstEventTimeoutMs()).toThrow(
+				"Invalid streamFirstEventTimeoutMs setting",
+			);
+		});
+
+		it("should persist values through setters", async () => {
+			const manager = SettingsManager.create(projectDir, agentDir);
+			manager.setStreamIdleTimeoutMs(60000);
+			manager.setStreamFirstEventTimeoutMs(180000);
+			await manager.flush();
+
+			const reloaded = SettingsManager.create(projectDir, agentDir);
+			expect(reloaded.getStreamIdleTimeoutMs()).toBe(60000);
+			expect(reloaded.getStreamFirstEventTimeoutMs()).toBe(180000);
 		});
 	});
 

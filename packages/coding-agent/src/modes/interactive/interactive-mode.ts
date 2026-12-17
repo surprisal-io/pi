@@ -5274,6 +5274,8 @@ export class InteractiveMode {
 					transport: this.settingsManager.getTransport(),
 					sessionShareDestination: this.settingsManager.getSessionShareDestination(),
 					httpIdleTimeoutMs: this.settingsManager.getHttpIdleTimeoutMs(),
+					streamIdleTimeoutMs: this.settingsManager.getStreamIdleTimeoutMs(),
+					streamFirstEventTimeoutMs: this.settingsManager.getStreamFirstEventTimeoutMs(),
 					cacheWarmingMode: this.settingsManager.getCacheWarmingMode(),
 					thinkingLevel: this.settingsManager.getDefaultThinkingLevel() ?? DEFAULT_THINKING_LEVEL,
 					availableThinkingLevels: [...THINKING_LEVEL_OPTIONS],
@@ -5351,6 +5353,17 @@ export class InteractiveMode {
 						this.settingsManager.setHttpIdleTimeoutMs(timeoutMs);
 						configureHttpDispatcher(timeoutMs);
 						this.showStatus(`HTTP idle timeout: ${formatHttpIdleTimeoutMs(timeoutMs)}`);
+					},
+					onStreamIdleTimeoutMsChange: (timeoutMs) => {
+						this.settingsManager.setStreamIdleTimeoutMs(timeoutMs);
+						this.session.agent.streamIdleTimeoutMs = timeoutMs;
+						this.session.agent.streamFirstEventTimeoutMs = this.settingsManager.getStreamFirstEventTimeoutMs();
+						this.showStatus(`Stream idle timeout: ${formatHttpIdleTimeoutMs(timeoutMs)}`);
+					},
+					onStreamFirstEventTimeoutMsChange: (timeoutMs) => {
+						this.settingsManager.setStreamFirstEventTimeoutMs(timeoutMs);
+						this.session.agent.streamFirstEventTimeoutMs = timeoutMs;
+						this.showStatus(`Stream first-event timeout: ${formatHttpIdleTimeoutMs(timeoutMs)}`);
 					},
 					onCacheWarmingModeChange: (mode) => {
 						this.session.setCacheWarmingMode(mode);

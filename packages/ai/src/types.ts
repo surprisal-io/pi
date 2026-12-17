@@ -279,6 +279,17 @@ export interface StreamOptions extends ProviderRequestOptions<Model<Api>> {
 	 */
 	websocketConnectTimeoutMs?: number;
 	/**
+	 * Maximum idle time in milliseconds between meaningful stream events
+	 * (content, thinking, tool-call progress, usage, or terminal event) before
+	 * aborting the request as a retryable timeout error. `0` disables it.
+	 */
+	streamIdleTimeoutMs?: number;
+	/**
+	 * Maximum time in milliseconds to wait for the first meaningful stream event
+	 * before aborting the request as a retryable timeout error. `0` disables it.
+	 */
+	streamFirstEventTimeoutMs?: number;
+	/**
 	 * Optional metadata to include in API requests.
 	 * Providers extract the fields they understand and ignore the rest.
 	 * For example, Anthropic uses `user_id` for abuse tracking and rate limiting.

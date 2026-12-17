@@ -139,6 +139,10 @@ export interface AgentOptions {
 	thinkingBudgets?: ThinkingBudgets;
 	transport?: Transport;
 	maxRetryDelayMs?: number;
+	/** Maximum idle time in ms between meaningful provider stream events. `0` disables. */
+	streamIdleTimeoutMs?: number;
+	/** Maximum wait in ms before the first meaningful provider stream event. `0` disables. */
+	streamFirstEventTimeoutMs?: number;
 	toolExecution?: ToolExecutionMode;
 	/**
 	 * How requests identify the app to providers, merged field by field over `DEFAULT_AGENT_IDENTITY`
@@ -234,6 +238,10 @@ export class Agent {
 	public transport: Transport;
 	/** Optional cap for provider-requested retry delays. */
 	public maxRetryDelayMs?: number;
+	/** Maximum idle time in ms between meaningful provider stream events. `0` disables. */
+	public streamIdleTimeoutMs?: number;
+	/** Maximum wait in ms before the first meaningful provider stream event. `0` disables. */
+	public streamFirstEventTimeoutMs?: number;
 	/** Tool execution strategy for assistant messages that contain multiple tool calls. */
 	public toolExecution: ToolExecutionMode;
 	/** Request identity forwarded to the stream function, over `DEFAULT_AGENT_IDENTITY`. */
@@ -263,6 +271,8 @@ export class Agent {
 		this.thinkingBudgets = runtimeOptions.thinkingBudgets;
 		this.transport = runtimeOptions.transport ?? "auto";
 		this.maxRetryDelayMs = runtimeOptions.maxRetryDelayMs;
+		this.streamIdleTimeoutMs = runtimeOptions.streamIdleTimeoutMs;
+		this.streamFirstEventTimeoutMs = runtimeOptions.streamFirstEventTimeoutMs;
 		this.toolExecution = runtimeOptions.toolExecution ?? "parallel";
 		this.identity = runtimeOptions.identity;
 	}
@@ -490,6 +500,8 @@ export class Agent {
 			transport: this.transport,
 			thinkingBudgets: this.thinkingBudgets,
 			maxRetryDelayMs: this.maxRetryDelayMs,
+			streamIdleTimeoutMs: this.streamIdleTimeoutMs,
+			streamFirstEventTimeoutMs: this.streamFirstEventTimeoutMs,
 			identity: this.identity,
 			toolExecution: this.toolExecution,
 			beforeToolCall: this.beforeToolCall,

@@ -128,6 +128,8 @@ See [Themes](themes.md) and [Terminal Setup](terminal-setup.md) for format and p
 | `transport` | `"auto" \| "sse" \| "websocket" \| "websocket-cached"` | `"auto"` | Preferred transport for AI providers that support multiple transports. |
 | `httpProxy` | string | None | Proxy URL applied as `HTTP_PROXY` and `HTTPS_PROXY` for Pi-managed HTTP clients. **Can only be set in agent-directory settings.** |
 | `httpIdleTimeoutMs` | number \| `"disabled"` | `300000` | HTTP header and body idle timeout in milliseconds. Set to `0` or `"disabled"` to disable. |
+| `streamIdleTimeoutMs` | number \| `"disabled"` | `120000` | Maximum idle time in milliseconds between meaningful streamed response events (content, thinking, tool calls, usage, or terminal event); transport keep-alives do not count. On expiry, the request is aborted and retried as a transient error. Set to `0` or `"disabled"` to disable. |
+| `streamFirstEventTimeoutMs` | number \| `"disabled"` | `300000` | Maximum wait in milliseconds before the first meaningful streamed response event, keeping slow prompt prefills and non-streaming reasoning models safe. Defaults to at least `300000` ms (or `0` when `streamIdleTimeoutMs` is `0`). Set to `0` or `"disabled"` to disable. |
 | `websocketConnectTimeoutMs` | number \| `"disabled"` | `15000` | WebSocket connection timeout in milliseconds. Set to `0` or `"disabled"` to disable. |
 | `retry.enabled` | boolean | `true` | Enable automatic agent-level retry for transient failures. |
 | `retry.maxRetries` | number | `3` | Maximum agent-level retry attempts. |

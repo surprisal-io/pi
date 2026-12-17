@@ -431,6 +431,18 @@ export const SettingsSchema = Type.Object(
 				description: 'HTTP header or body idle timeout in milliseconds; 0 or "disabled" disables it.',
 			}),
 		),
+		streamIdleTimeoutMs: Type.Optional(
+			timeoutSetting({
+				description:
+					'Maximum idle time in milliseconds between meaningful streamed response events (content, thinking, tool calls, usage, or end); 0 or "disabled" disables it.',
+			}),
+		),
+		streamFirstEventTimeoutMs: Type.Optional(
+			timeoutSetting({
+				description:
+					'Maximum wait in milliseconds before the first meaningful streamed response event; 0 or "disabled" disables it. Defaults to at least 300000 ms (or 0 when streamIdleTimeoutMs is 0).',
+			}),
+		),
 		cacheWarming: Type.Optional(
 			Type.Union([Type.Literal("off"), Type.Literal("streaming"), Type.Literal("idle")], {
 				description:
